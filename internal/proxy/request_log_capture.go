@@ -91,8 +91,9 @@ func (c *payloadCaptureReadCloser) Truncated() bool {
 
 // countingReadCloser wraps a body stream and records total read bytes.
 type countingReadCloser struct {
-	rc    io.ReadCloser
-	total int64
+	rc      io.ReadCloser
+	total   int64
+	readErr error
 }
 
 func newCountingReadCloser(rc io.ReadCloser) *countingReadCloser {
@@ -103,6 +104,9 @@ func (c *countingReadCloser) Read(p []byte) (int, error) {
 	n, err := c.rc.Read(p)
 	if n > 0 {
 		c.total += int64(n)
+	}
+	if err != nil && err != io.EOF {
+		c.readErr = err
 	}
 	return n, err
 }

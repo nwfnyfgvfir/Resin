@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { Suspense, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Cable,
@@ -259,7 +259,9 @@ export function AppShell() {
           transition={{ duration: 0.24, ease: "easeOut" }}
           className="content"
         >
-          <Outlet />
+          <Suspense fallback={<p className="muted" role="status">{t("正在加载页面...")}</p>}>
+            <Outlet />
+          </Suspense>
         </motion.div>
       </main>
     </div>

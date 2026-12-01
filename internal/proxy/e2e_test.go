@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -343,6 +344,51 @@ func TestReverseProxy_E2ESuccess(t *testing.T) {
 	}
 	if got := w.Body.String(); got != "reverse-e2e" {
 		t.Fatalf("body: got %q, want %q", got, "reverse-e2e")
+	}
+}
+
+func TestReverseProxy_LogsTruncatedResponse(t *testing.T) {
+	env := newProxyE2EEnv(t)
+	events := newMockEventEmitter()
+	payload := strings.Repeat("x", 8192)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Length", fmt.Sprint(len(payload)+1))
+		_, _ = io.WriteString(w, payload)
+		w.(http.Flusher).Flush()
+	}))
+	defer upstream.Close()
+	proxy := httptest.NewServer(NewReverseProxy(ReverseProxyConfig{
+		ProxyToken:     "tok",
+		Router:         env.router,
+		Pool:           env.pool,
+		PlatformLookup: env.pool,
+		Events:         events,
+	}))
+	defer proxy.Close()
+	client := http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Post(proxy.URL+"/tok/plat:acct/http/"+upstream.Listener.Addr().String()+"/download", "text/plain", strings.NewReader("request"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	// The server can discard buffered downstream bytes when it aborts. The
+	// bytes received by the client must still be a prefix of the upstream body.
+	if !errors.Is(err, io.ErrUnexpectedEOF) || len(body) == 0 || !strings.HasPrefix(payload, string(body)) || resp.StatusCode != http.StatusOK {
+		t.Fatalf("response status=%d, body bytes=%d, error=%v", resp.StatusCode, len(body), err)
+	}
+	select {
+	case log := <-events.logCh:
+		if log.NetOK || log.HTTPStatus != http.StatusOK || log.UpstreamStage != "reverse_upstream_body_read" ||
+			log.ResinError != ErrUpstreamRequestFailed.ResinError || log.IngressBytes <= int64(len(payload)) || log.EgressBytes <= int64(len("request")) {
+			t.Fatalf("incorrect log for truncated response: %+v", log)
+		}
+		if event := <-events.finishedCh; event.NetOK {
+			t.Fatal("truncated response counted as a successful request")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected request log")
 	}
 }
 
@@ -1003,10 +1049,10 @@ func TestForwardProxy_CONNECTResponseFlushFailureDoesNotPenalizeNode(t *testing.
 	}
 }
 
-func TestForwardProxy_CONNECTZeroTrafficMarkedFailed(t *testing.T) {
+func TestForwardProxy_UnusedCONNECTClosedByClientIsNeutral(t *testing.T) {
 	env := newProxyE2EEnv(t)
 	emitter := newMockEventEmitter()
-	health := &mockHealthRecorder{}
+	health := &mockPassiveHealthRecorder{done: make(chan struct{}, 1)}
 
 	targetLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -1077,14 +1123,8 @@ func TestForwardProxy_CONNECTZeroTrafficMarkedFailed(t *testing.T) {
 		if logEv.HTTPStatus != http.StatusOK {
 			t.Fatalf("HTTPStatus: got %d, want %d", logEv.HTTPStatus, http.StatusOK)
 		}
-		if logEv.NetOK {
-			t.Fatal("CONNECT zero-traffic log net_ok: got true, want false")
-		}
-		if logEv.ResinError != "UPSTREAM_REQUEST_FAILED" {
-			t.Fatalf("CONNECT zero-traffic resin_error: got %q, want %q", logEv.ResinError, "UPSTREAM_REQUEST_FAILED")
-		}
-		if logEv.UpstreamStage != "connect_zero_traffic" {
-			t.Fatalf("CONNECT zero-traffic upstream_stage: got %q, want %q", logEv.UpstreamStage, "connect_zero_traffic")
+		if !logEv.NetOK || logEv.ResinError != "" || logEv.UpstreamStage != "" {
+			t.Fatalf("client closed unused tunnel: %+v", logEv)
 		}
 		if logEv.EgressBytes != 0 || logEv.IngressBytes != 0 {
 			t.Fatalf("CONNECT zero-traffic bytes: ingress=%d egress=%d, want both 0", logEv.IngressBytes, logEv.EgressBytes)
@@ -1093,17 +1133,11 @@ func TestForwardProxy_CONNECTZeroTrafficMarkedFailed(t *testing.T) {
 		t.Fatal("expected CONNECT log event")
 	}
 
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		if health.resultCalls.Load() > 0 {
-			if health.lastSuccess.Load() != 0 {
-				t.Fatalf("RecordResult lastSuccess: got %d, want 0", health.lastSuccess.Load())
-			}
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case <-health.done:
+		t.Fatal("client closed unused tunnel and produced passive health feedback")
+	case <-time.After(50 * time.Millisecond):
 	}
-	t.Fatal("expected RecordResult call for CONNECT zero-traffic failure")
 }
 
 func TestForwardProxy_CONNECTHalfTrafficNotMarkedZeroTraffic(t *testing.T) {

@@ -1,17 +1,19 @@
+import { lazy } from "react";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { AppShell } from "../components/AppShell";
 import { LoginPage } from "../features/auth/LoginPage";
-import { DashboardPage } from "../features/dashboard/DashboardPage";
-import { EndpointsPage } from "../features/endpoints/EndpointsPage";
-import { GeoIPPage } from "../features/geoip/GeoIPPage";
-import { NodesPage } from "../features/nodes/NodesPage";
 import { RequireAuth } from "../features/auth/RequireAuth";
-import { PlatformDetailPage } from "../features/platforms/PlatformDetailPage";
-import { PlatformPage } from "../features/platforms/PlatformPage";
-import { RequestLogsPage } from "../features/requestLogs/RequestLogsPage";
-import { RulesPage } from "../features/rules/RulesPage";
-import { SubscriptionPage } from "../features/subscriptions/SubscriptionPage";
-import { SystemConfigPage } from "../features/systemConfig/SystemConfigPage";
+
+const DashboardPage = lazy(() => import("../features/dashboard/DashboardPage").then(({ DashboardPage }) => ({ default: DashboardPage })));
+const EndpointsPage = lazy(() => import("../features/endpoints/EndpointsPage").then(({ EndpointsPage }) => ({ default: EndpointsPage })));
+const GeoIPPage = lazy(() => import("../features/geoip/GeoIPPage").then(({ GeoIPPage }) => ({ default: GeoIPPage })));
+const NodesPage = lazy(() => import("../features/nodes/NodesPage").then(({ NodesPage }) => ({ default: NodesPage })));
+const PlatformDetailPage = lazy(() => import("../features/platforms/PlatformDetailPage").then(({ PlatformDetailPage }) => ({ default: PlatformDetailPage })));
+const PlatformPage = lazy(() => import("../features/platforms/PlatformPage").then(({ PlatformPage }) => ({ default: PlatformPage })));
+const RequestLogsPage = lazy(() => import("../features/requestLogs/RequestLogsPage").then(({ RequestLogsPage }) => ({ default: RequestLogsPage })));
+const RulesPage = lazy(() => import("../features/rules/RulesPage").then(({ RulesPage }) => ({ default: RulesPage })));
+const SubscriptionPage = lazy(() => import("../features/subscriptions/SubscriptionPage").then(({ SubscriptionPage }) => ({ default: SubscriptionPage })));
+const SystemConfigPage = lazy(() => import("../features/systemConfig/SystemConfigPage").then(({ SystemConfigPage }) => ({ default: SystemConfigPage })));
 
 function NodesRoute() {
   const location = useLocation();

@@ -279,6 +279,63 @@ func TestHTTPProxy_FailoverAfterStaleConnectionAndRedialFailure(t *testing.T) {
 	}
 }
 
+func TestHTTPProxy_FailoverAvoidsExhaustedExitForSameTarget(t *testing.T) {
+	for _, kind := range []string{"forward", "reverse"} {
+		t.Run(kind, func(t *testing.T) {
+			env := newProxyE2EEnv(t)
+			first := seedFailoverLease(t, env)
+			plat, _ := env.pool.GetPlatform(first.PlatformID)
+			plat.PassiveCircuitBreakerDisabled = true
+			key := model.LeaseKey{PlatformID: first.PlatformID, Account: failoverAccount}
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if lease := env.router.ReadLease(key); lease == nil || lease.NodeHash != first.NodeHash {
+					t.Errorf("lease updated before the alternate responded: %+v", lease)
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer upstream.Close()
+			otherTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer otherTarget.Close()
+
+			var failedDials, backupDials atomic.Int32
+			failTarget := func(ctx context.Context, network string, dest M.Socksaddr) (net.Conn, error) {
+				if dest.String() == upstream.Listener.Addr().String() {
+					failedDials.Add(1)
+					return nil, errors.New("target unreachable on this exit")
+				}
+				return (&net.Dialer{}).DialContext(ctx, network, dest.String())
+			}
+			setProxyE2EOutboundDialFunc(t, env, failTarget)
+			addFailoverNode(t, env, "same-a", first.EgressIP, 2*time.Millisecond, failTarget)
+			addFailoverNode(t, env, "same-b", first.EgressIP, 3*time.Millisecond, failTarget)
+			backup := addFailoverNode(t, env, "other-exit", "203.0.113.12", time.Millisecond,
+				func(ctx context.Context, network string, dest M.Socksaddr) (net.Conn, error) {
+					backupDials.Add(1)
+					return (&net.Dialer{}).DialContext(ctx, network, dest.String())
+				})
+			events := newMockEventEmitter()
+			firstResp := serveFailoverHTTP(env, kind, http.MethodGet, upstream.URL, nil, events)
+			if item := <-events.logCh; firstResp.Code != http.StatusBadGateway ||
+				item.RetryCount != maxOutboundAttempts-1 || failedDials.Load() != maxOutboundAttempts || backupDials.Load() != 0 {
+				t.Fatalf("first request status=%d, log=%+v, same/other dials=%d/%d", firstResp.Code, item, failedDials.Load(), backupDials.Load())
+			}
+			unaffected := serveFailoverHTTP(env, kind, http.MethodGet, otherTarget.URL, nil, events)
+			if item := <-events.logCh; unaffected.Code != http.StatusNoContent || item.NodeHash != first.NodeHash {
+				t.Fatalf("another port was affected by cooldown, status=%d, log=%+v", unaffected.Code, item)
+			}
+			recovered := serveFailoverHTTP(env, kind, http.MethodGet, upstream.URL, nil, events)
+			if item := <-events.logCh; recovered.Code != http.StatusNoContent || item.NodeHash != backup.Hex() || item.RetryCount != 0 {
+				t.Fatalf("alternate exit was not tried first, status=%d, log=%+v", recovered.Code, item)
+			}
+			if lease := env.router.ReadLease(key); lease == nil || lease.NodeHash != backup.Hex() || backupDials.Load() != 1 {
+				t.Fatalf("successful failover did not commit: lease=%+v, backup dials=%d", lease, backupDials.Load())
+			}
+		})
+	}
+}
+
 func TestTunnelEarlyCloseRotatesLeaseWithPassiveCircuitBreakerDisabled(t *testing.T) {
 	for _, requireBidirectional := range []bool{true, false} {
 		t.Run(fmt.Sprintf("requireBidirectional=%t", requireBidirectional), func(t *testing.T) {

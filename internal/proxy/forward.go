@@ -232,7 +232,7 @@ func (p *ForwardProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	if p.bypass != nil && p.bypass.ShouldBypass(r.Host) {
 		transport = p.directHTTPTransport()
 	} else {
-		attempts, routeErr := selectOutboundAttempts(p.router, p.pool, platName, account, r.Host)
+		attempts, routeErr := selectOutboundAttempts(p.router, p.pool, platName, account, httpOutboundTarget(r.URL))
 		if routeErr != nil {
 			lifecycle.setProxyError(routeErr)
 			lifecycle.setHTTPStatus(routeErr.HTTPCode)

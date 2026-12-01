@@ -11,13 +11,10 @@ start-instance.sh
 .local/
 .workbuddy-ai/
 
-# Local Go and web UI tests
-*_test.go
+# Local test output
 /coverage.out
 /*.test
 /*.test.exe
-/webui/**/*.test.*
-/webui/**/*.spec.*
 /webui/coverage/
 /webui/playwright-report/
 /webui/test-results/

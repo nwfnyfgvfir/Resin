@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: resin
+          POSTGRES_USER: resin
+          POSTGRES_PASSWORD: resin
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U resin -d resin"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: webui/package-lock.json
+      - name: Lint and build WebUI
+        working-directory: webui
+        run: |
+          npm ci
+          npm run lint
+          npm run build
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Run Go tests
+        env:
+          CGO_ENABLED: '0'
+        run: go test -mod=readonly -tags 'with_quic with_wireguard with_grpc with_utls with_gvisor' ./...

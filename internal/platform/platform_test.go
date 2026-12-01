@@ -363,3 +363,65 @@ func TestPlatform_FullRebuild_ClearsOld(t *testing.T) {
 		t.Fatalf("unexpected egress index after rebuild: %v", nodes)
 	}
 }
+
+func TestPlatform_FullRebuildPublishesCompleteViewAndAppliesPendingDirtyUpdate(t *testing.T) {
+	p := NewPlatform("p1", "Test", nil, nil)
+	h1 := makeHash(`{"id":"existing"}`)
+	h2 := makeHash(`{"id":"added"}`)
+	e1 := makeFullyRoutableEntry(h1, "sub1")
+	e2 := makeFullyRoutableEntry(h2, "sub1")
+	oldIP := e1.GetEgressIP()
+	p.FullRebuild(func(fn func(node.Hash, *node.NodeEntry) bool) { fn(h1, e1) }, alwaysLookup, usGeoLookup)
+
+	building, publish, rebuilt := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		p.FullRebuild(func(fn func(node.Hash, *node.NodeEntry) bool) {
+			fn(h2, e2)
+			close(building)
+			<-publish
+			fn(h1, e1)
+		}, alwaysLookup, usGeoLookup)
+		close(rebuilt)
+	}()
+	defer func() {
+		select {
+		case <-publish:
+		default:
+			close(publish)
+		}
+	}()
+	<-building
+	if view := p.View(); view.Size() != 1 || !view.Contains(h1) || view.Contains(h2) {
+		t.Fatal("reader saw a partially rebuilt routable view")
+	}
+	indexed := make(chan []node.Hash, 1)
+	go func() { indexed <- p.EgressNodes(oldIP) }()
+	select {
+	case nodes := <-indexed:
+		if len(nodes) != 1 || nodes[0] != h1 {
+			t.Fatalf("reader saw a partially rebuilt egress index: %v", nodes)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("egress lookup waited for rebuild")
+	}
+
+	newIP := netip.MustParseAddr("203.0.113.2")
+	e2.SetEgressIP(newIP)
+	dirtyDone := make(chan struct{})
+	go func() {
+		p.NotifyDirty(h2, func(node.Hash) (*node.NodeEntry, bool) { return e2, true }, alwaysLookup, usGeoLookup)
+		close(dirtyDone)
+	}()
+	close(publish)
+	<-rebuilt
+	<-dirtyDone
+	if view := p.View(); view.Size() != 2 || !view.Contains(h1) || !view.Contains(h2) {
+		t.Fatal("missing node after view publication")
+	}
+	if nodes := p.EgressNodes(oldIP); len(nodes) != 1 || nodes[0] != h1 {
+		t.Fatalf("stale egress index after dirty update: %v", nodes)
+	}
+	if nodes := p.EgressNodes(newIP); len(nodes) != 1 || nodes[0] != h2 {
+		t.Fatalf("dirty update was lost during rebuild: %v", nodes)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -66,9 +67,7 @@ type RouteResult struct {
 	NodeTag      string // display tag: "<Subscription>/<Tag>" (DESIGN.md §601)
 	LeaseCreated bool
 
-	leaseCreatedAtNs int64
-	leaseExpiryNs    int64
-	bindingRevision  uint64
+	binding leaseBinding
 }
 
 const livePickAttempts = 2 // first pick + one retry
@@ -93,7 +92,7 @@ func (r *Router) RouteRequest(platName, account, target string) (RouteResult, er
 	if account == "" {
 		result, err = r.routeRandom(plat, state, targetDomain)
 	} else {
-		result, err = r.routeSticky(plat, state, account, targetDomain, time.Now())
+		result, err = r.routeSticky(plat, state, account, target, targetDomain, time.Now())
 	}
 	if err != nil {
 		return RouteResult{}, err
@@ -152,6 +151,7 @@ func (r *Router) routeSticky(
 	plat *platform.Platform,
 	state *PlatformRoutingState,
 	account string,
+	target string,
 	targetDomain string,
 	now time.Time,
 ) (RouteResult, error) {
@@ -160,6 +160,16 @@ func (r *Router) routeSticky(
 	var routeErr error
 
 	_, _ = state.Leases.leases.Compute(account, func(current Lease, loaded bool) (Lease, xsync.ComputeOp) {
+		if loaded && current.exitFailures != nil && !current.IsExpired(now) {
+			avoid := current.failedExits(target, now)
+			if slices.Contains(avoid, current.EgressIP) {
+				if trial, ok := r.pickAlternate(plat, state, targetDomain, nil, avoid); ok {
+					trial.observeLease(current)
+					result = trial
+					return current, xsync.CancelOp
+				}
+			}
+		}
 		newLease, op, routeResult, err := r.decideStickyLease(
 			plat,
 			state,
@@ -175,9 +185,7 @@ func (r *Router) routeSticky(
 			return newLease, op
 		}
 		result = routeResult
-		result.leaseCreatedAtNs = newLease.CreatedAtNs
-		result.leaseExpiryNs = newLease.ExpiryNs
-		result.bindingRevision = newLease.bindingRevision
+		result.observeLease(newLease)
 		return newLease, op
 	})
 
@@ -213,7 +221,7 @@ func (r *Router) decideStickyLease(
 		}
 		if current.needsRotation {
 			excluded := map[node.Hash]struct{}{current.NodeHash: {}}
-			if route, ok := r.pickAlternate(plat, state, targetDomain, excluded); ok {
+			if route, ok := r.pickAlternate(plat, state, targetDomain, excluded, nil); ok {
 				replacement := r.replaceLeaseRoute(plat, state, account, current, route, now)
 				route.LeaseCreated = replacement.EgressIP != current.EgressIP
 				return replacement, xsync.UpdateOp, route, nil
@@ -437,20 +445,20 @@ func (r *Router) selectLiveRandomRoute(
 	stats *IPLoadStats,
 	targetDomain string,
 ) (node.Hash, *node.NodeEntry, error) {
-	var lastMissing node.Hash
+	var lastIneligible node.Hash
 	for i := 0; i < livePickAttempts; i++ {
 		h, err := randomRoute(plat, stats, r.pool, targetDomain, r.authorities(), r.p2cWindow())
 		if err != nil {
 			return node.Zero, nil, err
 		}
 		entry, ok := r.pool.GetEntry(h)
-		if ok {
+		if ok && plat.View().Contains(h) {
 			return h, entry, nil
 		}
-		lastMissing = h
+		lastIneligible = h
 	}
-	if lastMissing != node.Zero {
-		return node.Zero, nil, fmt.Errorf("%w: selected node %s no longer in pool", ErrNoAvailableNodes, lastMissing.Hex())
+	if lastIneligible != node.Zero {
+		return node.Zero, nil, fmt.Errorf("%w: selected node %s is no longer routable", ErrNoAvailableNodes, lastIneligible.Hex())
 	}
 	return node.Zero, nil, ErrNoAvailableNodes
 }

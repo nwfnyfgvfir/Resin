@@ -4,6 +4,10 @@ import (
 	"context"
 	"iter"
 	"math/rand/v2"
+	"net"
+	"net/netip"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/Resinat/Resin/internal/netutil"
@@ -12,8 +16,45 @@ import (
 	"github.com/puzpuzpuz/xsync/v4"
 )
 
+const (
+	exitFailureCooldown   = 30 * time.Second
+	maxRecentExitFailures = 4
+)
+
+type leaseExitFailure struct {
+	target  string
+	ip      netip.Addr
+	untilNs int64
+}
+
+func failoverTargetKey(target string) string {
+	host, port, err := net.SplitHostPort(target)
+	if err != nil {
+		return strings.ToLower(target)
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return net.JoinHostPort(ip.String(), port)
+	}
+	return net.JoinHostPort(strings.ToLower(host), port)
+}
+
+func (l Lease) failedExits(target string, now time.Time) []netip.Addr {
+	if l.exitFailures == nil {
+		return nil
+	}
+	key, nowNs := failoverTargetKey(target), now.UnixNano()
+	var exits []netip.Addr
+	for _, failure := range l.exitFailures {
+		if failure.target == key && failure.untilNs > nowNs {
+			exits = append(exits, failure.ip)
+		}
+	}
+	return exits
+}
+
 // AlternateRoutes prefers a lease another request has already established,
-// then the original exit, then bounded samples from the platform.
+// then the original exit, then bounded samples from the platform. Exits on
+// cooldown for this target are fallback candidates.
 func (r *Router) AlternateRoutes(ctx context.Context, account string, first RouteResult, target string) iter.Seq[RouteResult] {
 	return func(yield func(RouteResult) bool) {
 		plat, ok := r.pool.GetPlatform(first.PlatformID)
@@ -27,8 +68,17 @@ func (r *Router) AlternateRoutes(ctx context.Context, account string, first Rout
 		domain := netutil.ExtractDomain(target)
 		tried := map[node.Hash]struct{}{first.NodeHash: {}}
 		for ctx.Err() == nil {
-			route, found := r.currentLeaseRoute(plat, state, account, tried)
-			if !found {
+			var route RouteResult
+			var found bool
+			var avoid []netip.Addr
+			if account != "" {
+				now := time.Now()
+				if current, ok := state.Leases.GetLease(account); ok && !current.IsExpired(now) {
+					avoid = current.failedExits(target, now)
+					route, found = r.currentLeaseRoute(plat, current, tried, avoid)
+				}
+			}
+			if !found && !slices.Contains(avoid, first.EgressIP) {
 				hash, sameIP := chooseSameIPRotationCandidate(plat, r.pool, first.EgressIP, domain, r.authorities(), r.p2cWindow(), tried)
 				if sameIP {
 					tried[hash] = struct{}{}
@@ -37,7 +87,10 @@ func (r *Router) AlternateRoutes(ctx context.Context, account string, first Rout
 				}
 			}
 			if !found {
-				route, found = r.pickAlternate(plat, state, domain, tried)
+				route, found = r.pickAlternate(plat, state, domain, tried, avoid)
+			}
+			if !found && len(avoid) > 0 {
+				route, found = r.pickAlternate(plat, state, domain, tried, nil)
 			}
 			if !found || ctx.Err() != nil {
 				return
@@ -56,12 +109,8 @@ func (r *Router) AlternateRoutes(ctx context.Context, account string, first Rout
 	}
 }
 
-func (r *Router) currentLeaseRoute(plat *platform.Platform, state *PlatformRoutingState, account string, tried map[node.Hash]struct{}) (RouteResult, bool) {
-	if account == "" {
-		return RouteResult{}, false
-	}
-	current, ok := state.Leases.GetLease(account)
-	if !ok || current.needsRotation || current.IsExpired(time.Now()) {
+func (r *Router) currentLeaseRoute(plat *platform.Platform, current Lease, tried map[node.Hash]struct{}, avoid []netip.Addr) (RouteResult, bool) {
+	if current.needsRotation || slices.Contains(avoid, current.EgressIP) {
 		return RouteResult{}, false
 	}
 	if _, attempted := tried[current.NodeHash]; attempted {
@@ -71,9 +120,7 @@ func (r *Router) currentLeaseRoute(plat *platform.Platform, state *PlatformRouti
 	if !ok || route.EgressIP != current.EgressIP {
 		return RouteResult{}, false
 	}
-	route.leaseCreatedAtNs = current.CreatedAtNs
-	route.leaseExpiryNs = current.ExpiryNs
-	route.bindingRevision = current.bindingRevision
+	route.observeLease(current)
 	return route, true
 }
 
@@ -82,7 +129,7 @@ const (
 	smallRoutableView    = 32
 )
 
-func (r *Router) pickAlternate(plat *platform.Platform, state *PlatformRoutingState, domain string, tried map[node.Hash]struct{}) (RouteResult, bool) {
+func (r *Router) pickAlternate(plat *platform.Platform, state *PlatformRoutingState, domain string, tried map[node.Hash]struct{}, avoid []netip.Addr) (RouteResult, bool) {
 	view := plat.View()
 	if view.Size() == 0 {
 		return RouteResult{}, false
@@ -93,7 +140,7 @@ func (r *Router) pickAlternate(plat *platform.Platform, state *PlatformRoutingSt
 		if _, attempted := tried[hash]; attempted || (n > 0 && hash == candidates[0].NodeHash) {
 			return
 		}
-		if route, ok := r.alternateRoute(plat, hash); ok {
+		if route, ok := r.alternateRoute(plat, hash); ok && !slices.Contains(avoid, route.EgressIP) {
 			candidates[n] = route
 			n++
 		}
@@ -121,6 +168,16 @@ func (r *Router) pickAlternate(plat *platform.Platform, state *PlatformRoutingSt
 			}
 		}
 	}
+	// A large cooled exit can dominate node sampling even when another exit
+	// is routable. Use the egress index to find candidates outside it.
+	if n == 0 && len(avoid) > 0 {
+		for _, hash := range plat.EgressNodesOutside(avoid, alternateSampleLimit) {
+			consider(hash)
+			if n == len(candidates) {
+				break
+			}
+		}
+	}
 	if n == 2 && preferRoute(candidates[1].NodeHash, candidates[0].NodeHash, plat, state.IPLoadStats, r.pool, domain, r.authorities(), r.p2cWindow()) {
 		return candidates[1], true
 	}
@@ -142,21 +199,40 @@ func (r *Router) alternateRoute(plat *platform.Platform, hash node.Hash) (RouteR
 	return withPlatformContext(plat, RouteResult{NodeHash: hash, EgressIP: ip}), true
 }
 
+type leaseBinding struct {
+	nodeHash    node.Hash
+	egressIP    netip.Addr
+	createdAtNs int64
+	expiryNs    int64
+	revision    uint64
+}
+
+func (route *RouteResult) observeLease(current Lease) {
+	route.binding = leaseBinding{
+		nodeHash:    current.NodeHash,
+		egressIP:    current.EgressIP,
+		createdAtNs: current.CreatedAtNs,
+		expiryNs:    current.ExpiryNs,
+		revision:    current.bindingRevision,
+	}
+}
+
 func (route RouteResult) matchesLease(current Lease, now time.Time) bool {
-	return !current.IsExpired(now) && current.NodeHash == route.NodeHash &&
-		current.EgressIP == route.EgressIP && current.CreatedAtNs == route.leaseCreatedAtNs &&
-		current.ExpiryNs == route.leaseExpiryNs && current.bindingRevision == route.bindingRevision
+	binding := route.binding
+	return !current.IsExpired(now) && current.NodeHash == binding.nodeHash &&
+		current.EgressIP == binding.egressIP && current.CreatedAtNs == binding.createdAtNs &&
+		current.ExpiryNs == binding.expiryNs && current.bindingRevision == binding.revision
 }
 
 // HasLeaseBinding reports whether this route observed an active sticky lease.
 func (route RouteResult) HasLeaseBinding() bool {
-	return route.leaseExpiryNs != 0
+	return route.binding.expiryNs != 0
 }
 
 // NoteLeaseFailure makes the next request reconsider this binding if it is
 // still active. The failure is local to the account and never opens a circuit.
 func (r *Router) NoteLeaseFailure(account string, route RouteResult) {
-	if account == "" || !route.HasLeaseBinding() {
+	if account == "" || !route.HasLeaseBinding() || route.NodeHash != route.binding.nodeHash || route.EgressIP != route.binding.egressIP {
 		return
 	}
 	state, ok := r.states.Load(route.PlatformID)
@@ -168,6 +244,43 @@ func (r *Router) NoteLeaseFailure(account string, route RouteResult) {
 			return current, xsync.CancelOp
 		}
 		current.needsRotation = true
+		return current, xsync.UpdateOp
+	})
+}
+
+// NoteExitFailure records a short, destination-specific cooldown after the
+// request spent its connection attempts on one exit. The bound node is kept
+// until a subsequent route has connected successfully.
+func (r *Router) NoteExitFailure(account, target string, route RouteResult, ip netip.Addr) {
+	if account == "" || target == "" || !route.HasLeaseBinding() || !ip.IsValid() {
+		return
+	}
+	state, ok := r.states.Load(route.PlatformID)
+	if !ok {
+		return
+	}
+	key := failoverTargetKey(target)
+	state.Leases.leases.Compute(account, func(current Lease, loaded bool) (Lease, xsync.ComputeOp) {
+		now := time.Now()
+		if !loaded || !route.matchesLease(current, now) {
+			return current, xsync.CancelOp
+		}
+		next := &[maxRecentExitFailures]leaseExitFailure{{target: key, ip: ip, untilNs: now.Add(exitFailureCooldown).UnixNano()}}
+		if current.exitFailures != nil {
+			nowNs := now.UnixNano()
+			i := 1
+			for _, failure := range current.exitFailures {
+				if failure.untilNs <= nowNs || (failure.target == key && failure.ip == ip) {
+					continue
+				}
+				next[i] = failure
+				i++
+				if i == len(next) {
+					break
+				}
+			}
+		}
+		current.exitFailures = next
 		return current, xsync.UpdateOp
 	})
 }
@@ -191,7 +304,7 @@ func (r *Router) CommitFailover(account string, first, connected RouteResult) {
 		if !loaded || !first.matchesLease(current, now) {
 			return current, xsync.CancelOp
 		}
-		if first.NodeHash == connected.NodeHash {
+		if current.NodeHash == connected.NodeHash && current.EgressIP == connected.EgressIP {
 			if !current.needsRotation {
 				return current, xsync.CancelOp
 			}

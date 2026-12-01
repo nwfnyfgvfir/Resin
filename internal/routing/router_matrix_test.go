@@ -369,11 +369,43 @@ func TestCommitFailoverPreservesEditedLease(t *testing.T) {
 	}
 	router.CommitFailover(account, first, alternate)
 	router.NoteLeaseFailure(account, first)
+	router.NoteExitFailure(account, "example.com", first, first.EgressIP)
 	if got := router.ReadLease(key); got == nil || *got != *edited {
 		t.Fatalf("lease changed after an in-flight failover: got %+v, want %+v", got, edited)
 	}
 	if route, err := router.RouteRequest(plat.Name, account, "example.com"); err != nil || route.NodeHash != firstHash {
 		t.Fatalf("stale failure rotated the edited lease: route=%+v err=%v", route, err)
+	}
+}
+
+func TestRouteRequest_ExitCooldownExpires(t *testing.T) {
+	pool := newRouterTestPool()
+	plat := platform.NewPlatform("plat-cooldown", "Plat-Cooldown", nil, nil)
+	pool.addPlatform(plat)
+	firstHash, firstEntry := newRoutableEntry(t, `{"id":"bound"}`, "203.0.113.60")
+	pool.addEntry(firstHash, firstEntry)
+	pool.rebuildPlatformView(plat)
+	router := newTestRouter(pool, nil)
+	const account, target = "acct", "example.com:443"
+	first, err := router.RouteRequest(plat.Name, account, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondHash, secondEntry := newRoutableEntry(t, `{"id":"spare"}`, "203.0.113.61")
+	pool.addEntry(secondHash, secondEntry)
+	pool.rebuildPlatformView(plat)
+	router.NoteExitFailure(account, target, first, first.EgressIP)
+	state := router.ensurePlatformState(plat.ID)
+	trial, err := router.RouteRequest(plat.Name, account, "EXAMPLE.com:443")
+	if err != nil || trial.NodeHash != secondHash {
+		t.Fatalf("expected a different exit during cooldown, got route=%+v err=%v", trial, err)
+	}
+	if lease, ok := state.Leases.GetLease(account); !ok || lease.NodeHash != firstHash {
+		t.Fatalf("unconfirmed trial changed the lease: %+v", lease)
+	}
+	returned, err := router.routeSticky(plat, state, account, target, "example.com", time.Now().Add(exitFailureCooldown))
+	if err != nil || returned.NodeHash != firstHash {
+		t.Fatalf("original exit stayed on cooldown: route=%+v err=%v", returned, err)
 	}
 }
 

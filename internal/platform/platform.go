@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/Resinat/Resin/internal/node"
 )
@@ -42,10 +43,13 @@ type Platform struct {
 	AllocationPolicy                 AllocationPolicy
 	PassiveCircuitBreakerDisabled    bool
 
-	// Routable view & its lock.
-	// viewMu serializes both FullRebuild and NotifyDirty.
-	view            *RoutableView
-	viewMu          sync.RWMutex
+	viewUpdateMu sync.Mutex
+	view         atomic.Pointer[platformView]
+}
+
+type platformView struct {
+	nodes           *RoutableView
+	egressMu        sync.RWMutex
 	nodesByEgressIP map[netip.Addr][]node.Hash
 	egressPositions map[node.Hash]egressPosition
 }
@@ -63,12 +67,14 @@ func NewPlatform(id, name string, regexFilters []*regexp.Regexp, regionFilters [
 
 // NewPlatformWithTagFilter creates a Platform with compiled line-oriented tag rules.
 func NewPlatformWithTagFilter(id, name string, regexFilters node.TagFilter, regionFilters []string) *Platform {
-	return &Platform{
-		ID:              id,
-		Name:            name,
-		RegexFilters:    regexFilters,
-		RegionFilters:   regionFilters,
-		view:            NewRoutableView(),
+	p := &Platform{ID: id, Name: name, RegexFilters: regexFilters, RegionFilters: regionFilters}
+	p.view.Store(newPlatformView())
+	return p
+}
+
+func newPlatformView() *platformView {
+	return &platformView{
+		nodes:           NewRoutableView(),
 		nodesByEgressIP: make(map[netip.Addr][]node.Hash),
 		egressPositions: make(map[node.Hash]egressPosition),
 	}
@@ -77,7 +83,7 @@ func NewPlatformWithTagFilter(id, name string, regexFilters node.TagFilter, regi
 // View returns the platform's routable view as a read-only interface.
 // External callers cannot Add/Remove/Clear — only FullRebuild and NotifyDirty can mutate.
 func (p *Platform) View() ReadOnlyView {
-	return p.view
+	return p.view.Load().nodes
 }
 
 // EgressNodes returns a snapshot of the routable nodes indexed for ip.
@@ -85,77 +91,102 @@ func (p *Platform) EgressNodes(ip netip.Addr) []node.Hash {
 	if !ip.IsValid() {
 		return nil
 	}
-	p.viewMu.RLock()
-	defer p.viewMu.RUnlock()
-	return slices.Clone(p.nodesByEgressIP[ip])
+	view := p.view.Load()
+	view.egressMu.RLock()
+	defer view.egressMu.RUnlock()
+	return slices.Clone(view.nodesByEgressIP[ip])
 }
 
-// FullRebuild clears the routable view and re-evaluates all nodes from the pool.
-// Acquires viewMu — any concurrent NotifyDirty calls block until rebuild completes.
+// EgressNodesOutside returns a bounded set of candidates without scanning the
+// nodes in excluded exit buckets.
+func (p *Platform) EgressNodesOutside(excluded []netip.Addr, limit int) []node.Hash {
+	if limit <= 0 {
+		return nil
+	}
+	view := p.view.Load()
+	view.egressMu.RLock()
+	defer view.egressMu.RUnlock()
+	var candidates []node.Hash
+	for ip, nodes := range view.nodesByEgressIP {
+		if slices.Contains(excluded, ip) {
+			continue
+		}
+		n := min(limit-len(candidates), len(nodes))
+		candidates = append(candidates, nodes[:n]...)
+		if len(candidates) == limit {
+			break
+		}
+	}
+	return candidates
+}
+
+// FullRebuild publishes the routable set and the egress index together. Dirty
+// updates wait for publication and re-evaluate against the latest node state.
 func (p *Platform) FullRebuild(
 	poolRange PoolRangeFunc,
 	subLookup node.SubLookupFunc,
 	geoLookup GeoLookupFunc,
 ) {
-	p.viewMu.Lock()
-	defer p.viewMu.Unlock()
+	p.viewUpdateMu.Lock()
+	defer p.viewUpdateMu.Unlock()
 
-	p.view.Clear()
-	clear(p.nodesByEgressIP)
-	clear(p.egressPositions)
+	next := newPlatformView()
 	poolRange(func(h node.Hash, entry *node.NodeEntry) bool {
-		p.setRoutableIP(h, p.evaluateNode(entry, subLookup, geoLookup))
+		next.setRoutableIP(h, p.evaluateNode(entry, subLookup, geoLookup))
 		return true
 	})
+	p.view.Store(next)
 }
 
 // NotifyDirty re-evaluates a single node and adds/removes it from the view.
-// Acquires viewMu — serialized with FullRebuild.
 func (p *Platform) NotifyDirty(
 	h node.Hash,
 	getEntry GetEntryFunc,
 	subLookup node.SubLookupFunc,
 	geoLookup GeoLookupFunc,
 ) {
-	p.viewMu.Lock()
-	defer p.viewMu.Unlock()
+	p.viewUpdateMu.Lock()
+	defer p.viewUpdateMu.Unlock()
 
 	entry, ok := getEntry(h)
 	var ip netip.Addr
 	if ok {
 		ip = p.evaluateNode(entry, subLookup, geoLookup)
 	}
-	p.setRoutableIP(h, ip)
+	view := p.view.Load()
+	view.egressMu.Lock()
+	defer view.egressMu.Unlock()
+	view.setRoutableIP(h, ip)
 }
 
-// setRoutableIP updates both indexes under viewMu.
-func (p *Platform) setRoutableIP(h node.Hash, ip netip.Addr) {
-	if pos, ok := p.egressPositions[h]; ok {
+// setRoutableIP updates both indexes. Callers modifying a published view hold egressMu.
+func (v *platformView) setRoutableIP(h node.Hash, ip netip.Addr) {
+	if pos, ok := v.egressPositions[h]; ok {
 		if pos.ip == ip {
 			return
 		}
-		bucket := p.nodesByEgressIP[pos.ip]
+		bucket := v.nodesByEgressIP[pos.ip]
 		last := len(bucket) - 1
 		if pos.index != last {
 			moved := bucket[last]
 			bucket[pos.index] = moved
-			p.egressPositions[moved] = pos
+			v.egressPositions[moved] = pos
 		}
 		if last == 0 {
-			delete(p.nodesByEgressIP, pos.ip)
+			delete(v.nodesByEgressIP, pos.ip)
 		} else {
-			p.nodesByEgressIP[pos.ip] = bucket[:last]
+			v.nodesByEgressIP[pos.ip] = bucket[:last]
 		}
-		delete(p.egressPositions, h)
+		delete(v.egressPositions, h)
 	}
 	if !ip.IsValid() {
-		p.view.Remove(h)
+		v.nodes.Remove(h)
 		return
 	}
-	bucket := p.nodesByEgressIP[ip]
-	p.egressPositions[h] = egressPosition{ip: ip, index: len(bucket)}
-	p.nodesByEgressIP[ip] = append(bucket, h)
-	p.view.Add(h)
+	bucket := v.nodesByEgressIP[ip]
+	v.egressPositions[h] = egressPosition{ip: ip, index: len(bucket)}
+	v.nodesByEgressIP[ip] = append(bucket, h)
+	v.nodes.Add(h)
 }
 
 // evaluateNode returns the indexed egress IP if the node is routable.

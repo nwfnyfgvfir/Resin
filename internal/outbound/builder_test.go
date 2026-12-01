@@ -557,7 +557,10 @@ func TestSingboxBuilder_ParseExtendedProtocols(t *testing.T) {
 }
 
 func TestSingboxBuilder_ParseDomainServerProtocols(t *testing.T) {
-	b := newTestSingboxBuilder(t)
+	b, err := NewSingboxBuilderWithConfig(SingboxBuilderConfig{DNSUpstreams: []string{"local"}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer b.Close()
 
 	cases := []struct {
@@ -591,7 +594,7 @@ func TestSingboxBuilder_ParseDomainServerProtocols(t *testing.T) {
 			raw: json.RawMessage(`{
 				"type":"wireguard",
 				"tag":"test-wg-domain",
-				"server":"wg.example.com",
+				"server":"localhost",
 				"server_port":2480,
 				"local_address":["172.16.0.2/32","fd01::1/128"],
 				"private_key":"eCtXsJZ27+4PbhDkHnB923tkUn2Gj59wZw5wFA75MnU=",

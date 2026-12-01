@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"iter"
 	"net"
+	"net/url"
 	"sync/atomic"
 	"time"
 
@@ -105,6 +106,21 @@ type outboundAttempts struct {
 	target  string
 }
 
+func httpOutboundTarget(target *url.URL) string {
+	port := target.Port()
+	if port == "" {
+		switch target.Scheme {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		default:
+			return target.Host
+		}
+	}
+	return net.JoinHostPort(target.Hostname(), port)
+}
+
 func selectOutboundAttempts(
 	router *routing.Router,
 	pool outbound.PoolAccessor,
@@ -162,12 +178,13 @@ func (a outboundAttempts) outbound(result routing.RouteResult) (routedOutbound, 
 // attemptFeedback keeps account recovery separate from global health feedback.
 // A sequence of connection attempts contributes at most one passive failure.
 type attemptFeedback struct {
-	attempts      outboundAttempts
-	health        HealthRecorder
-	lifecycle     *requestLifecycle
-	firstFailure  routing.RouteResult
-	failedBinding routing.RouteResult
-	multipleExits bool
+	attempts           outboundAttempts
+	health             HealthRecorder
+	lifecycle          *requestLifecycle
+	firstFailure       routing.RouteResult
+	failedBinding      routing.RouteResult
+	connectionFailures int
+	multipleExits      bool
 }
 
 func (f *attemptFeedback) failed(route routing.RouteResult, stage string, err error, affectsLease bool) {
@@ -179,8 +196,11 @@ func (f *attemptFeedback) failed(route routing.RouteResult, stage string, err er
 	} else if f.firstFailure.EgressIP != route.EgressIP {
 		f.multipleExits = true
 	}
-	if affectsLease && route.HasLeaseBinding() {
-		f.failedBinding = route
+	if affectsLease {
+		f.connectionFailures++
+		if route.HasLeaseBinding() {
+			f.failedBinding = route
+		}
 	}
 }
 
@@ -199,7 +219,11 @@ func (f *attemptFeedback) finish(connected bool) {
 		return
 	}
 	if !connected {
-		f.attempts.router.NoteLeaseFailure(f.attempts.account, f.failedBinding)
+		if f.connectionFailures == maxOutboundAttempts && !f.multipleExits {
+			f.attempts.router.NoteExitFailure(f.attempts.account, f.attempts.target, f.failedBinding, f.firstFailure.EgressIP)
+		} else {
+			f.attempts.router.NoteLeaseFailure(f.attempts.account, f.failedBinding)
+		}
 	}
 	// Failures on several exits without a working route are ambiguous.
 	if connected || !f.multipleExits {

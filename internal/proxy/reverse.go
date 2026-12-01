@@ -269,7 +269,29 @@ func (p *ReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		egressBodyCounter = newCountingReadCloser(body)
 		r.Body = egressBodyCounter
 	}
-	defer lifecycle.finish()
+	defer func() {
+		if upstreamTrace.shouldCommitEgress() {
+			lifecycle.addEgressBytes(pendingEgressHeaderBytes)
+			if egressBodyCounter != nil {
+				lifecycle.addEgressBytes(egressBodyCounter.Total())
+			}
+		}
+		if ingressBodyCounter != nil {
+			lifecycle.addIngressBytes(ingressBodyCounter.Total())
+			if err := ingressBodyCounter.readErr; err != nil && r.Context().Err() == nil {
+				if proxyErr := classifyUpstreamError(err); proxyErr != nil {
+					lifecycle.setProxyError(proxyErr)
+					lifecycle.setUpstreamError("reverse_upstream_body_read", err)
+					lifecycle.setNetOK(false)
+				}
+			}
+		}
+		if upgradedStreamCounter != nil {
+			lifecycle.addIngressBytes(upgradedStreamCounter.TotalRead())
+			lifecycle.addEgressBytes(upgradedStreamCounter.TotalWrite())
+		}
+		lifecycle.finish()
+	}()
 
 	// Resolve account in three phases:
 	// 1) Use path account directly when present.
@@ -301,7 +323,7 @@ func (p *ReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if p.bypass != nil && p.bypass.ShouldBypass(parsed.Host) {
 		transport = p.directHTTPTransport()
 	} else {
-		attempts, routeErr := selectOutboundAttempts(p.router, p.pool, parsed.PlatformName, account, parsed.Host)
+		attempts, routeErr := selectOutboundAttempts(p.router, p.pool, parsed.PlatformName, account, httpOutboundTarget(target))
 		if routeErr != nil {
 			lifecycle.setProxyError(routeErr)
 			lifecycle.setHTTPStatus(routeErr.HTTPCode)
@@ -350,6 +372,14 @@ func (p *ReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ModifyResponse: func(resp *http.Response) error {
 			lifecycle.setHTTPStatus(resp.StatusCode)
 			lifecycle.addIngressBytes(headerWireLen(resp.Header))
+			lifecycle.setNetOK(true)
+			if hasRoute {
+				recordPassiveResultAsync(p.health, route, true)
+			}
+			if detailCfg.Enabled {
+				respHeaders, respHeadersLen, respHeadersTruncated := captureHeadersWithLimit(resp.Header, detailCfg.RespHeadersMaxBytes)
+				lifecycle.setRespHeadersCaptured(respHeaders, respHeadersLen, respHeadersTruncated)
+			}
 			if resp.StatusCode == http.StatusSwitchingProtocols {
 				// 101 upgrade responses require a writable backend body
 				// (io.ReadWriteCloser). Do not wrap resp.Body here; wrapping with a
@@ -362,58 +392,23 @@ func (p *ReverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					upgradedStreamCounter = newCountingReadWriteCloser(rwc)
 					resp.Body = upgradedStreamCounter
 				}
-				if detailCfg.Enabled {
-					respHeaders, respHeadersLen, respHeadersTruncated := captureHeadersWithLimit(resp.Header, detailCfg.RespHeadersMaxBytes)
-					lifecycle.setRespHeadersCaptured(respHeaders, respHeadersLen, respHeadersTruncated)
-				}
-				lifecycle.setNetOK(true)
-				if hasRoute {
-					recordPassiveResultAsync(p.health, route, true)
-				}
 				return nil
 			}
 			if resp.Body != nil && resp.Body != http.NoBody {
 				body := resp.Body
 				if detailCfg.Enabled {
-					respHeaders, respHeadersLen, respHeadersTruncated := captureHeadersWithLimit(resp.Header, detailCfg.RespHeadersMaxBytes)
-					lifecycle.setRespHeadersCaptured(respHeaders, respHeadersLen, respHeadersTruncated)
 					respBodyCapture := newPayloadCaptureReadCloser(body, detailCfg.RespBodyMaxBytes)
 					body = respBodyCapture
 					lifecycle.setRespBodyCapture(respBodyCapture)
 				}
 				ingressBodyCounter = newCountingReadCloser(body)
 				resp.Body = ingressBodyCounter
-			} else if detailCfg.Enabled {
-				respHeaders, respHeadersLen, respHeadersTruncated := captureHeadersWithLimit(resp.Header, detailCfg.RespHeadersMaxBytes)
-				lifecycle.setRespHeadersCaptured(respHeaders, respHeadersLen, respHeadersTruncated)
-			}
-			// Intentional coarse-grained policy:
-			// mark node success once upstream response headers arrive.
-			// Further attribution for mid-body stream failures is expensive and noisy
-			// (client abort vs upstream reset vs network blip), and the added
-			// complexity is not worth it for the current phase.
-			lifecycle.setNetOK(true)
-			if hasRoute {
-				recordPassiveResultAsync(p.health, route, true)
 			}
 			return nil
 		},
 	}
 
 	proxy.ServeHTTP(w, r)
-	if upstreamTrace.shouldCommitEgress() {
-		lifecycle.addEgressBytes(pendingEgressHeaderBytes)
-		if egressBodyCounter != nil {
-			lifecycle.addEgressBytes(egressBodyCounter.Total())
-		}
-	}
-	if ingressBodyCounter != nil {
-		lifecycle.addIngressBytes(ingressBodyCounter.Total())
-	}
-	if upgradedStreamCounter != nil {
-		lifecycle.addIngressBytes(upgradedStreamCounter.TotalRead())
-		lifecycle.addEgressBytes(upgradedStreamCounter.TotalWrite())
-	}
 }
 
 // resolveDefaultPlatform looks up the default platform for reverse-proxy

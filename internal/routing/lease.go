@@ -20,6 +20,7 @@ type Lease struct {
 
 	bindingRevision uint64
 	needsRotation   bool
+	exitFailures    *[maxRecentExitFailures]leaseExitFailure // immutable after publication
 }
 
 // LeaseTable manages per-account sticky leases for a single platform.

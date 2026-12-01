@@ -7,6 +7,19 @@ import (
 	"time"
 )
 
+func TestPumpPreparedTunnelReader_UpstreamClosesFirstWithoutTraffic(t *testing.T) {
+	client, clientPeer := net.Pipe()
+	defer clientPeer.Close()
+	upstream, upstreamPeer := net.Pipe()
+	_ = upstreamPeer.Close()
+	result := pumpPreparedTunnelReader(client, client, &preparedTunnel{upstreamConn: upstream}, tunnelPumpOptions{
+		requireBidirectionalTraffic: true,
+	})
+	if result.netOK || result.upstreamStage != "connect_zero_traffic" {
+		t.Fatalf("upstream closed unused tunnel: %+v", result)
+	}
+}
+
 func TestPumpPreparedTunnelReader_FallsBackToFullCloseWhenHalfCloseUnavailable(t *testing.T) {
 	clientBase, clientPeer := net.Pipe()
 	upstreamBase, upstreamPeer := net.Pipe()

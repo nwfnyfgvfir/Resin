@@ -2,7 +2,7 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
 import { AlertTriangle, ArrowLeft, Info, RefreshCw, Search, Sparkles, Trash2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { useForm } from "react-hook-form";
 import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { Badge } from "../../components/ui/Badge";
@@ -45,8 +45,11 @@ import {
   type PlatformFormValues,
 } from "./formModel";
 import { PlatformAccessPanel } from "./PlatformAccessPanel";
-import { PlatformMonitorPanel } from "./PlatformMonitorPanel";
 import type { PlatformLease } from "./types";
+
+const PlatformMonitorPanel = lazy(() =>
+  import("./PlatformMonitorPanel").then(({ PlatformMonitorPanel }) => ({ default: PlatformMonitorPanel })),
+);
 
 type PlatformDetailTab = "monitor" | "access" | "config" | "ops";
 
@@ -504,7 +507,9 @@ export function PlatformDetailPage() {
                 aria-labelledby="platform-tab-monitor"
                 className="platform-detail-panel"
               >
-                <PlatformMonitorPanel platform={platform} />
+                <Suspense fallback={<p className="muted" role="status">{t("平台监控数据加载中...")}</p>}>
+                  <PlatformMonitorPanel platform={platform} />
+                </Suspense>
               </div>
             ) : null}
 

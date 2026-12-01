@@ -334,6 +334,7 @@ Note: Once enabled, requests without authentication information are rejected ins
   "没有匹配的节点": "No matching nodes",
   "没有匹配规则": "No matching rules",
   "没有匹配日志": "No matching logs",
+  "正在加载页面...": "Loading page...",
   "正在加载平台数据...": "Loading platform data...",
   "正在加载平台详情...": "Loading platform details...",
   "正在加载节点数据...": "Loading node data...",

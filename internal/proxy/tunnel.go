@@ -263,10 +263,19 @@ func pumpPreparedTunnelReader(
 	}
 	ingressBytesCh := make(chan copyResult, 1)
 	egressBytesCh := make(chan copyResult, 1)
-	var clientReadEnded atomic.Bool
+	const (
+		clientReadEnded = iota + 1
+		upstreamReadEnded
+	)
+	var firstReadEnd atomic.Uint32
 	var upstreamEndedEarly, upstreamWriteFailed, upstreamResponded bool
 	go func() {
-		clientReader := &firstByteReader{reader: clientToUpstream, onEnd: func(error) { clientReadEnded.Store(true) }}
+		clientReader := &firstByteReader{
+			reader: clientToUpstream,
+			onEnd: func(error) {
+				firstReadEnd.CompareAndSwap(0, clientReadEnded)
+			},
+		}
 		upstreamWriter := tunnelWriteObserver{Writer: session.upstreamConn, onError: func() { upstreamWriteFailed = true }}
 		n, copyErr := io.Copy(upstreamWriter, clientReader)
 		if !isBenignTunnelCopyError(copyErr) || !closeWriteConn(session.upstreamConn) {
@@ -287,7 +296,7 @@ func pumpPreparedTunnelReader(
 				}
 			},
 			onEnd: func(err error) {
-				upstreamEndedEarly = !clientReadEnded.Load() && !errors.Is(err, context.Canceled)
+				upstreamEndedEarly = firstReadEnd.CompareAndSwap(0, upstreamReadEnded) && !errors.Is(err, context.Canceled)
 			},
 		}
 		n, copyErr := io.Copy(clientConn, upstreamReader)
@@ -317,6 +326,11 @@ func pumpPreparedTunnelReader(
 		upstreamResponded: upstreamResponded,
 		earlyUpstreamFailure: !upstreamResponded && (upstreamWriteFailed ||
 			(egressResult.n > 0 && (upstreamEndedEarly || opts.requireBidirectionalTraffic))),
+	}
+	// Closing an unused client tunnel provides no evidence about the node.
+	if firstReadEnd.Load() == clientReadEnded && !upstreamResponded && !upstreamWriteFailed &&
+		ingressResult.n == 0 && egressResult.n == 0 {
+		return result
 	}
 	switch {
 	case !ingressErrBenign:
