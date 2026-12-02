@@ -20,6 +20,28 @@ func TestPumpPreparedTunnelReader_UpstreamClosesFirstWithoutTraffic(t *testing.T
 	}
 }
 
+func TestPumpPreparedTunnelReader_ClientClosesAfterWritingBeforeReply(t *testing.T) {
+	client, clientPeer := net.Pipe()
+	upstream, upstreamPeer := net.Pipe()
+	const payload = "request"
+	go func() {
+		defer clientPeer.Close()
+		_, _ = io.WriteString(clientPeer, payload)
+	}()
+	go func() {
+		defer upstreamPeer.Close()
+		_, _ = io.Copy(io.Discard, upstreamPeer)
+	}()
+
+	result := pumpPreparedTunnelReader(client, client, &preparedTunnel{upstreamConn: upstream}, tunnelPumpOptions{
+		requireBidirectionalTraffic: true,
+	})
+	if result.egressBytes != int64(len(payload)) || result.upstreamResponded ||
+		result.netOK || !result.earlyUpstreamFailure || !result.earlyFailureAmbiguous {
+		t.Fatalf("expected ambiguous missing reply after client close: %+v", result)
+	}
+}
+
 func TestPumpPreparedTunnelReader_FallsBackToFullCloseWhenHalfCloseUnavailable(t *testing.T) {
 	clientBase, clientPeer := net.Pipe()
 	upstreamBase, upstreamPeer := net.Pipe()

@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"net/http/httptrace"
 	"strings"
@@ -291,16 +292,21 @@ func (p *ForwardProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	// Copy end-to-end response headers and body.
 	lifecycle.addIngressBytes(copyEndToEndHeaders(w.Header(), resp.Header))
 	w.WriteHeader(resp.StatusCode)
-	copiedBytes, copyErr := io.Copy(w, resp.Body)
+	body := newCountingReadCloser(resp.Body)
+	copiedBytes, copyErr := copyForwardResponseBody(w, body)
 	lifecycle.addIngressBytes(copiedBytes)
 	if copyErr != nil {
-		if shouldRecordForwardCopyFailure(r, copyErr) {
+		if shouldRecordForwardCopyFailure(r, body.readErr) {
 			lifecycle.setProxyError(ErrUpstreamRequestFailed)
-			lifecycle.setUpstreamError("forward_upstream_to_client_copy", copyErr)
+			lifecycle.setUpstreamError("forward_upstream_to_client_copy", body.readErr)
 			lifecycle.setNetOK(false)
 			if hasRoute {
 				recordPassiveResultAsync(p.health, route, false)
 			}
+		}
+		// Let net/http terminate the response without marking a partial body complete.
+		if r.Context().Value(http.ServerContextKey) != nil {
+			panic(http.ErrAbortHandler)
 		}
 		return
 	}
@@ -309,6 +315,35 @@ func (p *ForwardProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	if hasRoute {
 		recordPassiveResultAsync(p.health, route, true)
 	}
+}
+
+func copyForwardResponseBody(w http.ResponseWriter, body io.Reader) (int64, error) {
+	mediaType, _, _ := mime.ParseMediaType(w.Header().Get("Content-Type"))
+	if mediaType != "text/event-stream" {
+		return io.Copy(w, body)
+	}
+
+	flush := http.NewResponseController(w).Flush
+	if err := flush(); err != nil {
+		if errors.Is(err, http.ErrNotSupported) {
+			return io.Copy(w, body)
+		}
+		return 0, err
+	}
+	return io.Copy(flushOnWrite{Writer: w, flush: flush}, body)
+}
+
+type flushOnWrite struct {
+	io.Writer
+	flush func() error
+}
+
+func (w flushOnWrite) Write(p []byte) (int, error) {
+	n, err := w.Writer.Write(p)
+	if err == nil {
+		err = w.flush()
+	}
+	return n, err
 }
 
 func (p *ForwardProxy) handleCONNECT(w http.ResponseWriter, r *http.Request) {
@@ -403,15 +438,11 @@ func (p *ForwardProxy) handleCONNECT(w http.ResponseWriter, r *http.Request) {
 	prepare.session.finish(relay)
 }
 
-// shouldRecordForwardCopyFailure decides whether an HTTP response body copy
-// error should be treated as an upstream/node failure.
-func shouldRecordForwardCopyFailure(r *http.Request, copyErr error) bool {
-	if copyErr == nil {
-		return false
-	}
+// shouldRecordForwardCopyFailure checks an error from reading the upstream body.
+func shouldRecordForwardCopyFailure(r *http.Request, readErr error) bool {
 	// Client-side cancellation while streaming should not penalise node health.
 	if r != nil && errors.Is(r.Context().Err(), context.Canceled) {
 		return false
 	}
-	return classifyUpstreamError(copyErr) != nil
+	return classifyUpstreamError(readErr) != nil
 }

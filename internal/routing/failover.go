@@ -22,9 +22,10 @@ const (
 )
 
 type leaseExitFailure struct {
-	target  string
-	ip      netip.Addr
-	untilNs int64
+	target   string
+	ip       netip.Addr
+	nodeHash node.Hash // zero once failures justify putting the exit on cooldown
+	untilNs  int64
 }
 
 func failoverTargetKey(target string) string {
@@ -45,11 +46,58 @@ func (l Lease) failedExits(target string, now time.Time) []netip.Addr {
 	key, nowNs := failoverTargetKey(target), now.UnixNano()
 	var exits []netip.Addr
 	for _, failure := range l.exitFailures {
-		if failure.target == key && failure.untilNs > nowNs {
+		if failure.target == key && failure.untilNs > nowNs && failure.nodeHash == node.Zero {
 			exits = append(exits, failure.ip)
 		}
 	}
 	return exits
+}
+
+// recordExitFailure keeps the latest observation for this destination and exit.
+// A second distinct node within the window starts the cooldown.
+func (l *Lease) recordExitFailure(key string, ip netip.Addr, hash node.Hash, now time.Time) bool {
+	next := &[maxRecentExitFailures]leaseExitFailure{{
+		target: key, ip: ip, nodeHash: hash, untilNs: now.Add(exitFailureCooldown).UnixNano(),
+	}}
+	if l.exitFailures != nil {
+		nowNs := now.UnixNano()
+		n := 1
+		for _, failure := range l.exitFailures {
+			if failure.untilNs <= nowNs {
+				continue
+			}
+			if failure.target == key && failure.ip == ip {
+				if failure.nodeHash != hash {
+					next[0].nodeHash = node.Zero
+				}
+			} else if n < len(next) {
+				next[n] = failure
+				n++
+			}
+		}
+	}
+	l.exitFailures = next
+	return next[0].nodeHash == node.Zero
+}
+
+func (l *Lease) clearExitFailure(target string, ip netip.Addr) bool {
+	if l.exitFailures == nil || target == "" {
+		return false
+	}
+	key := failoverTargetKey(target)
+	for i, failure := range l.exitFailures {
+		if failure.target == key && failure.ip == ip {
+			next := *l.exitFailures
+			copy(next[i:], next[i+1:])
+			next[len(next)-1] = leaseExitFailure{}
+			l.exitFailures = nil
+			if next[0].target != "" {
+				l.exitFailures = &next
+			}
+			return true
+		}
+	}
+	return false
 }
 
 // AlternateRoutes prefers a lease another request has already established,
@@ -229,9 +277,9 @@ func (route RouteResult) HasLeaseBinding() bool {
 	return route.binding.expiryNs != 0
 }
 
-// NoteLeaseFailure makes the next request reconsider this binding if it is
-// still active. The failure is local to the account and never opens a circuit.
-func (r *Router) NoteLeaseFailure(account string, route RouteResult) {
+// NoteLeaseFailure makes the next request reconsider the active binding.
+// A target scopes single-exit failure evidence to that destination.
+func (r *Router) NoteLeaseFailure(account, target string, route RouteResult) {
 	if account == "" || !route.HasLeaseBinding() || route.NodeHash != route.binding.nodeHash || route.EgressIP != route.binding.egressIP {
 		return
 	}
@@ -240,7 +288,15 @@ func (r *Router) NoteLeaseFailure(account string, route RouteResult) {
 		return
 	}
 	state.Leases.leases.Compute(account, func(current Lease, loaded bool) (Lease, xsync.ComputeOp) {
-		if !loaded || !route.matchesLease(current, time.Now()) || current.needsRotation {
+		now := time.Now()
+		if !loaded || !route.matchesLease(current, now) {
+			return current, xsync.CancelOp
+		}
+		if target != "" {
+			if current.recordExitFailure(failoverTargetKey(target), route.EgressIP, route.NodeHash, now) {
+				return current, xsync.UpdateOp
+			}
+		} else if current.needsRotation {
 			return current, xsync.CancelOp
 		}
 		current.needsRotation = true
@@ -265,29 +321,14 @@ func (r *Router) NoteExitFailure(account, target string, route RouteResult, ip n
 		if !loaded || !route.matchesLease(current, now) {
 			return current, xsync.CancelOp
 		}
-		next := &[maxRecentExitFailures]leaseExitFailure{{target: key, ip: ip, untilNs: now.Add(exitFailureCooldown).UnixNano()}}
-		if current.exitFailures != nil {
-			nowNs := now.UnixNano()
-			i := 1
-			for _, failure := range current.exitFailures {
-				if failure.untilNs <= nowNs || (failure.target == key && failure.ip == ip) {
-					continue
-				}
-				next[i] = failure
-				i++
-				if i == len(next) {
-					break
-				}
-			}
-		}
-		current.exitFailures = next
+		current.recordExitFailure(key, ip, node.Zero, now)
 		return current, xsync.UpdateOp
 	})
 }
 
 // CommitFailover confirms the connected route only while the observed binding
 // is still current, preserving its TTL for same-exit changes.
-func (r *Router) CommitFailover(account string, first, connected RouteResult) {
+func (r *Router) CommitFailover(account, target string, first, connected RouteResult) {
 	if account == "" || !first.HasLeaseBinding() || first.PlatformID != connected.PlatformID {
 		return
 	}
@@ -304,8 +345,9 @@ func (r *Router) CommitFailover(account string, first, connected RouteResult) {
 		if !loaded || !first.matchesLease(current, now) {
 			return current, xsync.CancelOp
 		}
+		clearedFailure := current.clearExitFailure(target, connected.EgressIP)
 		if current.NodeHash == connected.NodeHash && current.EgressIP == connected.EgressIP {
-			if !current.needsRotation {
+			if !current.needsRotation && !clearedFailure {
 				return current, xsync.CancelOp
 			}
 			current.needsRotation = false

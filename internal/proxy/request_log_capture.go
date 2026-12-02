@@ -6,37 +6,58 @@ import (
 	"net/http"
 )
 
-// captureRequestHeaders serializes headers to canonical wire format for
-// request-log payload capture.
-func captureRequestHeaders(header http.Header) []byte {
-	if header == nil {
-		return nil
-	}
-	var buf bytes.Buffer
-	_ = header.Clone().Write(&buf)
-	return buf.Bytes()
-}
-
 // headerWireLen returns canonical wire-format header bytes length.
 func headerWireLen(header http.Header) int64 {
-	if header == nil || len(header) == 0 {
-		return 0
-	}
-	var buf bytes.Buffer
-	_ = header.Write(&buf)
-	return int64(buf.Len())
+	_, totalLen, _ := captureHeadersWithLimit(header, 0)
+	return int64(totalLen)
 }
 
 func captureHeadersWithLimit(header http.Header, maxBytes int) ([]byte, int, bool) {
-	payload := captureRequestHeaders(header)
-	totalLen := len(payload)
-	if totalLen == 0 {
+	if len(header) == 0 {
 		return nil, 0, false
 	}
-	if maxBytes >= 0 && totalLen > maxBytes {
-		return payload[:maxBytes], totalLen, true
+	capture := headerCaptureWriter{maxBytes: maxBytes, payload: []byte{}}
+	_ = header.Write(&capture)
+	if capture.totalLen == 0 {
+		return nil, 0, false
 	}
-	return payload, totalLen, false
+	return capture.payload, capture.totalLen, len(capture.payload) < capture.totalLen
+}
+
+// headerCaptureWriter counts the canonical header bytes while storing a bounded prefix.
+type headerCaptureWriter struct {
+	maxBytes int
+	totalLen int
+	payload  []byte
+}
+
+func (w *headerCaptureWriter) Write(p []byte) (int, error) {
+	n := w.captureLen(len(p))
+	w.payload = append(w.payload, p[:n]...)
+	return len(p), nil
+}
+
+// WriteString allows http.Header.Write to pass large values without copying them first.
+func (w *headerCaptureWriter) WriteString(s string) (int, error) {
+	n := w.captureLen(len(s))
+	w.payload = append(w.payload, s[:n]...)
+	return len(s), nil
+}
+
+func (w *headerCaptureWriter) captureLen(n int) int {
+	w.totalLen += n
+	if w.maxBytes < 0 {
+		return n
+	}
+	n = min(n, w.maxBytes-len(w.payload))
+	needed := len(w.payload) + n
+	if needed > cap(w.payload) {
+		capacity := min(w.maxBytes, max(64, needed, 2*cap(w.payload)))
+		grown := make([]byte, len(w.payload), capacity)
+		copy(grown, w.payload)
+		w.payload = grown
+	}
+	return n
 }
 
 type payloadCaptureReadCloser struct {

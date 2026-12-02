@@ -46,14 +46,15 @@ type tunnelPrepareResult struct {
 }
 
 type tunnelRelayResult struct {
-	ingressBytes         int64
-	egressBytes          int64
-	netOK                bool
-	proxyErr             *ProxyError
-	upstreamStage        string
-	upstreamErr          error
-	upstreamResponded    bool
-	earlyUpstreamFailure bool
+	ingressBytes          int64
+	egressBytes           int64
+	netOK                 bool
+	proxyErr              *ProxyError
+	upstreamStage         string
+	upstreamErr           error
+	upstreamResponded     bool
+	earlyUpstreamFailure  bool
+	earlyFailureAmbiguous bool
 }
 
 type tunnelPumpOptions struct {
@@ -180,6 +181,7 @@ func prepareRoutedTunnel(ctx context.Context, deps tunnelDeps, feedback *attempt
 				}
 				if !result.netOK || result.earlyUpstreamFailure {
 					feedback.failed(route, result.upstreamStage, result.upstreamErr, result.earlyUpstreamFailure)
+					feedback.earlyFailureAmbiguous = result.earlyFailureAmbiguous
 				}
 				feedback.finish(result.upstreamResponded)
 				if result.netOK && result.upstreamResponded {
@@ -319,13 +321,15 @@ func pumpPreparedTunnelReader(
 		egressErrBenign = true
 	}
 
+	upstreamFailed := !upstreamResponded && (upstreamWriteFailed || (egressResult.n > 0 && upstreamEndedEarly))
+	missingReply := !upstreamResponded && egressResult.n > 0 && opts.requireBidirectionalTraffic
 	result := tunnelRelayResult{
-		ingressBytes:      ingressResult.n,
-		egressBytes:       egressResult.n,
-		netOK:             true,
-		upstreamResponded: upstreamResponded,
-		earlyUpstreamFailure: !upstreamResponded && (upstreamWriteFailed ||
-			(egressResult.n > 0 && (upstreamEndedEarly || opts.requireBidirectionalTraffic))),
+		ingressBytes:          ingressResult.n,
+		egressBytes:           egressResult.n,
+		netOK:                 true,
+		upstreamResponded:     upstreamResponded,
+		earlyUpstreamFailure:  upstreamFailed || missingReply,
+		earlyFailureAmbiguous: missingReply && !upstreamFailed,
 	}
 	// Closing an unused client tunnel provides no evidence about the node.
 	if firstReadEnd.Load() == clientReadEnded && !upstreamResponded && !upstreamWriteFailed &&

@@ -192,6 +192,8 @@ func (s *Service) flush(entries []proxy.RequestLogEntry) {
 	} else if n > 0 {
 		log.Printf("[requestlog] flushed %d entries", n)
 	}
+	// Release payloads and strings before the batch's backing array is reused.
+	clear(entries)
 }
 
 // Repo returns the underlying repository for query access.

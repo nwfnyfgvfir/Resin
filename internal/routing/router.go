@@ -168,6 +168,12 @@ func (r *Router) routeSticky(
 					result = trial
 					return current, xsync.CancelOp
 				}
+				// Keep trying same-exit nodes when every other exit is unavailable.
+				if rotated, route, ok := r.tryLeaseSameIPRotation(plat, account, current, targetDomain, nowNs); ok {
+					route.observeLease(rotated)
+					result = route
+					return rotated, xsync.UpdateOp
+				}
 			}
 		}
 		newLease, op, routeResult, err := r.decideStickyLease(

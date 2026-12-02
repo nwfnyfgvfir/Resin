@@ -178,13 +178,14 @@ func (a outboundAttempts) outbound(result routing.RouteResult) (routedOutbound, 
 // attemptFeedback keeps account recovery separate from global health feedback.
 // A sequence of connection attempts contributes at most one passive failure.
 type attemptFeedback struct {
-	attempts           outboundAttempts
-	health             HealthRecorder
-	lifecycle          *requestLifecycle
-	firstFailure       routing.RouteResult
-	failedBinding      routing.RouteResult
-	connectionFailures int
-	multipleExits      bool
+	attempts              outboundAttempts
+	health                HealthRecorder
+	lifecycle             *requestLifecycle
+	firstFailure          routing.RouteResult
+	failedBinding         routing.RouteResult
+	connectionFailures    int
+	multipleExits         bool
+	earlyFailureAmbiguous bool
 }
 
 func (f *attemptFeedback) failed(route routing.RouteResult, stage string, err error, affectsLease bool) {
@@ -211,7 +212,7 @@ func (f *attemptFeedback) confirm(route routing.RouteResult) {
 	} else if f.failedBinding.HasLeaseBinding() {
 		observed = f.failedBinding
 	}
-	f.attempts.router.CommitFailover(f.attempts.account, observed, route)
+	f.attempts.router.CommitFailover(f.attempts.account, f.attempts.target, observed, route)
 }
 
 func (f *attemptFeedback) finish(connected bool) {
@@ -219,10 +220,14 @@ func (f *attemptFeedback) finish(connected bool) {
 		return
 	}
 	if !connected {
-		if f.connectionFailures == maxOutboundAttempts && !f.multipleExits {
-			f.attempts.router.NoteExitFailure(f.attempts.account, f.attempts.target, f.failedBinding, f.firstFailure.EgressIP)
+		target := f.attempts.target
+		if f.multipleExits || f.earlyFailureAmbiguous {
+			target = ""
+		}
+		if f.connectionFailures == maxOutboundAttempts && target != "" {
+			f.attempts.router.NoteExitFailure(f.attempts.account, target, f.failedBinding, f.firstFailure.EgressIP)
 		} else {
-			f.attempts.router.NoteLeaseFailure(f.attempts.account, f.failedBinding)
+			f.attempts.router.NoteLeaseFailure(f.attempts.account, target, f.failedBinding)
 		}
 	}
 	// Failures on several exits without a working route are ambiguous.

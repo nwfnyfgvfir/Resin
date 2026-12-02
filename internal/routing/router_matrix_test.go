@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/netip"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -367,8 +368,8 @@ func TestCommitFailoverPreservesEditedLease(t *testing.T) {
 	if err := router.UpsertLease(*edited); err != nil {
 		t.Fatal(err)
 	}
-	router.CommitFailover(account, first, alternate)
-	router.NoteLeaseFailure(account, first)
+	router.CommitFailover(account, "example.com", first, alternate)
+	router.NoteLeaseFailure(account, "example.com", first)
 	router.NoteExitFailure(account, "example.com", first, first.EgressIP)
 	if got := router.ReadLease(key); got == nil || *got != *edited {
 		t.Fatalf("lease changed after an in-flight failover: got %+v, want %+v", got, edited)
@@ -409,6 +410,78 @@ func TestRouteRequest_ExitCooldownExpires(t *testing.T) {
 	}
 }
 
+func TestLeaseExitCooldownRequiresDistinctRecentNodes(t *testing.T) {
+	const target = "example.com:443"
+	now := time.Unix(1000, 0)
+	ip := netip.MustParseAddr("203.0.113.60")
+	first, second := node.Hash{1}, node.Hash{2}
+	var original Lease
+	if original.recordExitFailure(target, ip, first, now) {
+		t.Fatal("one failed node put its exit on cooldown")
+	}
+	for _, tc := range []struct {
+		name    string
+		hash    node.Hash
+		elapsed time.Duration
+		cools   bool
+	}{
+		{"repeated node", first, time.Second, false},
+		{"distinct recent node", second, time.Second, true},
+		{"expired first failure", second, exitFailureCooldown, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lease := original
+			observed := now.Add(tc.elapsed)
+			if cooled := lease.recordExitFailure(target, ip, tc.hash, observed); cooled != tc.cools {
+				t.Fatalf("recorded cooldown=%t, want %t", cooled, tc.cools)
+			}
+			if exits := lease.failedExits(target, observed); slices.Contains(exits, ip) != tc.cools {
+				t.Fatalf("cooled exits=%v, want exit %s included=%t", exits, ip, tc.cools)
+			}
+			if exits := original.failedExits(target, observed); len(exits) != 0 {
+				t.Fatalf("updated the shared lease snapshot: %v", exits)
+			}
+		})
+	}
+}
+
+func TestRouteRequest_ExitCooldownAllowsSameExitRecovery(t *testing.T) {
+	pool := newRouterTestPool()
+	plat := platform.NewPlatform("plat-recovery", "Plat-Recovery", nil, nil)
+	pool.addPlatform(plat)
+	firstHash, firstEntry := newRoutableEntry(t, `{"id":"first"}`, "203.0.113.60")
+	pool.addEntry(firstHash, firstEntry)
+	pool.rebuildPlatformView(plat)
+	router := newTestRouter(pool, nil)
+	const account, target = "acct", "example.com:443"
+	first, err := router.RouteRequest(plat.Name, account, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sameHash, sameEntry := newRoutableEntry(t, `{"id":"same"}`, "203.0.113.60")
+	pool.addEntry(sameHash, sameEntry)
+	pool.rebuildPlatformView(plat)
+	router.NoteLeaseFailure(account, target, first)
+	same, err := router.RouteRequest(plat.Name, account, target)
+	if err != nil || same.NodeHash != sameHash {
+		t.Fatalf("same-exit rotation failed: route=%+v err=%v", same, err)
+	}
+	router.NoteLeaseFailure(account, target, same)
+
+	fallback, err := router.RouteRequest(plat.Name, account, target)
+	if err != nil || fallback.NodeHash != firstHash || fallback.binding.expiryNs != first.binding.expiryNs {
+		t.Fatalf("same-exit fallback failed: route=%+v err=%v", fallback, err)
+	}
+	router.CommitFailover(account, "EXAMPLE.com:443", fallback, fallback)
+	otherHash, otherEntry := newRoutableEntry(t, `{"id":"other"}`, "203.0.113.61")
+	pool.addEntry(otherHash, otherEntry)
+	pool.rebuildPlatformView(plat)
+	recovered, err := router.RouteRequest(plat.Name, account, target)
+	if err != nil || recovered.NodeHash != firstHash {
+		t.Fatalf("successful response left the exit on cooldown: route=%+v err=%v", recovered, err)
+	}
+}
+
 func TestAlternateRoutesPrefersConcurrentLeaseOverOriginalExit(t *testing.T) {
 	pool := newRouterTestPool()
 	plat := platform.NewPlatform("plat-concurrent", "Plat-Concurrent", nil, nil)
@@ -427,7 +500,7 @@ func TestAlternateRoutesPrefersConcurrentLeaseOverOriginalExit(t *testing.T) {
 	pool.addEntry(same, sameEntry)
 	pool.addEntry(other, otherEntry)
 	pool.rebuildPlatformView(plat)
-	router.CommitFailover(account, first, withPlatformContext(plat, RouteResult{
+	router.CommitFailover(account, "example.com", first, withPlatformContext(plat, RouteResult{
 		NodeHash: other, EgressIP: otherEntry.GetEgressIP(),
 	}))
 	for alternate := range router.AlternateRoutes(context.Background(), account, first, "example.com") {

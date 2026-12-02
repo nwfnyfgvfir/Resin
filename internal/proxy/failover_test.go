@@ -384,6 +384,80 @@ func TestTunnelEarlyCloseRotatesLeaseWithPassiveCircuitBreakerDisabled(t *testin
 	}
 }
 
+func TestTunnelFailoverAvoidsExitAfterDistinctEarlyFailures(t *testing.T) {
+	for _, protocol := range []string{"CONNECT", "SOCKS5"} {
+		t.Run(protocol, func(t *testing.T) {
+			env := newProxyE2EEnv(t)
+			first := seedFailoverLease(t, env)
+			plat, _ := env.pool.GetPlatform(first.PlatformID)
+			plat.PassiveCircuitBreakerDisabled = true
+			key := model.LeaseKey{PlatformID: first.PlatformID, Account: failoverAccount}
+			const payload = "request"
+			dial := func(respond bool) func(context.Context, string, M.Socksaddr) (net.Conn, error) {
+				return func(context.Context, string, M.Socksaddr) (net.Conn, error) {
+					conn, peer := net.Pipe()
+					go func() {
+						defer peer.Close()
+						data := make([]byte, len(payload))
+						if _, err := io.ReadFull(peer, data); err == nil && respond {
+							_, _ = peer.Write(data)
+						}
+					}()
+					return conn, nil
+				}
+			}
+			setProxyE2EOutboundDialFunc(t, env, dial(false))
+			same := addFailoverNode(t, env, "same", first.EgressIP, time.Millisecond, dial(false))
+			winner := addFailoverNode(t, env, "other", "203.0.113.11", time.Millisecond, dial(true))
+
+			const target = "192.0.2.4:443"
+			events := newMockEventEmitter()
+			open := newFailoverTunnelClient(t, protocol, env, events)
+			for _, want := range []string{first.NodeHash, same.Hex()} {
+				conn, reader := open(target)
+				writeAll(t, conn, []byte(payload))
+				if _, err := reader.ReadByte(); !errors.Is(err, io.EOF) {
+					t.Fatalf("expected disconnect from %s, got %v", want, err)
+				}
+				_ = conn.Close()
+				select {
+				case event := <-events.logCh:
+					if event.NodeHash != want || event.NetOK || event.UpstreamStage != "connect_no_ingress_traffic" {
+						t.Fatalf("expected early disconnect on %s, got %+v", want, event)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("expected failed tunnel log")
+				}
+			}
+
+			otherPort, err := env.router.RouteRequest("plat", failoverAccount, "192.0.2.4:80")
+			if err != nil || otherPort.NodeHash != same {
+				t.Fatalf("cooldown affected another port: route=%+v err=%v", otherPort, err)
+			}
+			conn, reader := open(target)
+			if lease := env.router.ReadLease(key); lease == nil || lease.NodeHash != same.Hex() || lease.ExpiryNs != first.ExpiryNs {
+				t.Fatalf("trial changed the lease before an upstream response: %+v", lease)
+			}
+			writeAll(t, conn, []byte(payload))
+			if echo := readExactly(t, reader, len(payload)); string(echo) != payload {
+				t.Fatalf("unexpected echo: %q", echo)
+			}
+			_ = conn.Close()
+			select {
+			case event := <-events.logCh:
+				if event.NodeHash != winner.Hex() || event.RetryCount != 0 {
+					t.Fatalf("expected first attempt on the healthy exit, got %+v", event)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("expected recovered tunnel log")
+			}
+			if lease := env.router.ReadLease(key); lease == nil || lease.NodeHash != winner.Hex() {
+				t.Fatalf("upstream response did not confirm the new lease: %+v", lease)
+			}
+		})
+	}
+}
+
 func TestTunnelFailoverStaysWithinBudgetAndPlatform(t *testing.T) {
 	env := newProxyE2EEnv(t)
 	first := seedFailoverLease(t, env)
@@ -460,44 +534,7 @@ func TestTunnelFailoverChangesExit(t *testing.T) {
 
 			events := newMockEventEmitter()
 			const dest = "127.0.0.1:12345"
-			var conn net.Conn
-			var reader *bufio.Reader
-			if kind == "CONNECT" {
-				proxy := NewForwardProxy(ForwardProxyConfig{ProxyToken: "tok", Router: env.router, Pool: env.pool, Events: events})
-				server := httptest.NewServer(proxy)
-				defer server.Close()
-				var err error
-				conn, err = net.Dial("tcp", server.Listener.Addr().String())
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer conn.Close()
-				_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-				reader = bufio.NewReader(conn)
-				req := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: %s\r\n\r\n", dest, dest, basicAuth("plat."+failoverAccount, "tok"))
-				writeAll(t, conn, []byte(req))
-				resp, err := http.ReadResponse(reader, &http.Request{Method: http.MethodConnect})
-				if err != nil || resp.StatusCode != http.StatusOK {
-					t.Fatalf("CONNECT reply = %v, error %v", resp, err)
-				}
-			} else {
-				proxy := NewSocks5Inbound(Socks5InboundConfig{ProxyToken: "tok", Router: env.router, Pool: env.pool, Events: events})
-				conn, reader, _ = startSocks5Session(t, proxy)
-				defer conn.Close()
-				_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-				writeAll(t, conn, []byte{socks5Version, 1, socks5MethodUserPass})
-				if reply := readExactly(t, reader, 2); reply[1] != socks5MethodUserPass {
-					t.Fatalf("unexpected SOCKS5 method reply: %v", reply)
-				}
-				writeAll(t, conn, socks5UserPassPacket("plat."+failoverAccount, "tok"))
-				if reply := readExactly(t, reader, 2); reply[1] != socks5UserPassStatusSuccess {
-					t.Fatalf("unexpected SOCKS5 auth reply: %v", reply)
-				}
-				writeAll(t, conn, socks5ConnectIPv4Packet(dest))
-				if reply := readExactly(t, reader, 10); reply[1] != socks5ReplySucceeded {
-					t.Fatalf("unexpected SOCKS5 connect reply: %v", reply)
-				}
-			}
+			conn, reader := newFailoverTunnelClient(t, kind, env, events)(dest)
 
 			key := model.LeaseKey{PlatformID: first.PlatformID, Account: failoverAccount}
 			if lease := env.router.ReadLease(key); lease == nil || lease.NodeHash != first.NodeHash {
@@ -528,6 +565,53 @@ func TestTunnelFailoverChangesExit(t *testing.T) {
 				t.Fatalf("unexpected per-exit load: %v", load)
 			}
 		})
+	}
+}
+
+func newFailoverTunnelClient(t *testing.T, protocol string, env *proxyE2EEnv, events EventEmitter) func(string) (net.Conn, *bufio.Reader) {
+	t.Helper()
+	if protocol == "CONNECT" {
+		proxy := NewForwardProxy(ForwardProxyConfig{ProxyToken: "tok", Router: env.router, Pool: env.pool, Health: env.pool, Events: events})
+		server := httptest.NewServer(proxy)
+		t.Cleanup(server.Close)
+		return func(target string) (net.Conn, *bufio.Reader) {
+			t.Helper()
+			conn, err := net.DialTimeout("tcp", server.Listener.Addr().String(), 3*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+			_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+			reader := bufio.NewReader(conn)
+			req := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: %s\r\n\r\n", target, target, basicAuth("plat."+failoverAccount, "tok"))
+			writeAll(t, conn, []byte(req))
+			resp, err := http.ReadResponse(reader, &http.Request{Method: http.MethodConnect})
+			if err != nil || resp.StatusCode != http.StatusOK {
+				t.Fatalf("CONNECT reply = %v, error %v", resp, err)
+			}
+			return conn, reader
+		}
+	}
+
+	proxy := NewSocks5Inbound(Socks5InboundConfig{ProxyToken: "tok", Router: env.router, Pool: env.pool, Health: env.pool, Events: events})
+	return func(target string) (net.Conn, *bufio.Reader) {
+		t.Helper()
+		conn, reader, _ := startSocks5Session(t, proxy)
+		t.Cleanup(func() { _ = conn.Close() })
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		writeAll(t, conn, []byte{socks5Version, 1, socks5MethodUserPass})
+		if reply := readExactly(t, reader, 2); reply[1] != socks5MethodUserPass {
+			t.Fatalf("unexpected SOCKS5 method reply: %v", reply)
+		}
+		writeAll(t, conn, socks5UserPassPacket("plat."+failoverAccount, "tok"))
+		if reply := readExactly(t, reader, 2); reply[1] != socks5UserPassStatusSuccess {
+			t.Fatalf("unexpected SOCKS5 auth reply: %v", reply)
+		}
+		writeAll(t, conn, socks5ConnectIPv4Packet(target))
+		if reply := readExactly(t, reader, 10); reply[1] != socks5ReplySucceeded {
+			t.Fatalf("unexpected SOCKS5 connect reply: %v", reply)
+		}
+		return conn, reader
 	}
 }
 

@@ -310,6 +310,26 @@ func TestService_FlushesByBatchSize(t *testing.T) {
 	t.Fatal("timed out waiting for service flush")
 }
 
+func TestService_FlushClearsReusedBatch(t *testing.T) {
+	repo := NewRepo(t.TempDir(), 0, 2)
+	if err := repo.Open(); err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	service := NewService(ServiceConfig{Repo: repo, FlushBatch: 4})
+	batch := make([]proxy.RequestLogEntry, 1, 4)
+	batch[0] = proxy.RequestLogEntry{ID: "logged", RespBody: []byte("response")}
+
+	reusable := service.flushOnBarrier(batch, make(chan struct{}))
+	if len(reusable) != 0 || batch[0].RespBody != nil || batch[0].ID != "" {
+		t.Fatalf("flushed entry still referenced by the reusable batch: %+v", batch[0])
+	}
+	payload, err := repo.GetPayloads("logged")
+	if err != nil || payload == nil || string(payload.RespBody) != "response" {
+		t.Fatalf("unexpected persisted payload %+v: %v", payload, err)
+	}
+}
+
 func TestService_RepoReadFlushesQueuedLogs(t *testing.T) {
 	repo := NewRepo(t.TempDir(), 1<<20, 5)
 	if err := repo.Open(); err != nil {
