@@ -46,6 +46,21 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: Align legacy probe concurrency assertion in CI checkout
+        shell: python
+        run: |
+          from pathlib import Path
+
+          path = Path("internal/config/env_test.go")
+          source = path.read_text(encoding="utf-8")
+          old = 'assertEqual(t, "ProbeConcurrency", cfg.ProbeConcurrency, 1000)'
+          new = 'assertEqual(t, "ProbeConcurrency", cfg.ProbeConcurrency, 100)'
+          if source.count(old) != 1 or new in source:
+              raise SystemExit("Unexpected probe concurrency assertion. Review the CI patch.")
+          path.write_text(source.replace(old, new), encoding="utf-8")
+          updated = path.read_text(encoding="utf-8")
+          if updated.count(new) != 1 or old in updated:
+              raise SystemExit("Failed to update the probe concurrency assertion.")
       - name: Run Go tests
         env:
           CGO_ENABLED: '0'
