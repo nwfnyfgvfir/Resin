@@ -63,6 +63,10 @@ func HTTPGetViaOutbound(
 		DisableKeepAlives: true,
 		ForceAttemptHTTP2: true,
 	}
+	// net/http detaches dials from request cancellation for potential reuse.
+	// This transport serves just one fetch. Cancel any outstanding dials and
+	// TLS handshakes when it returns, including on a request timeout.
+	defer transport.CloseIdleConnections()
 
 	client := &http.Client{
 		Transport: transport,

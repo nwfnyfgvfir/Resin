@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync/atomic"
 
 	"github.com/Resinat/Resin/internal/config"
@@ -70,6 +71,11 @@ func NewServerWithAddress(
 	authed.Handle("GET /api/v1/system/config", HandleSystemConfig(runtimeCfg))
 	authed.Handle("GET /api/v1/system/config/default", HandleSystemDefaultConfig())
 	authed.Handle("GET /api/v1/system/config/env", HandleSystemEnvConfig(envCfg))
+	// Empty admin tokens disable authentication. Never expose profiles in that mode.
+	if strings.TrimSpace(adminToken) != "" {
+		authed.Handle("GET /api/v1/system/pprof/heap", handleRuntimeProfile("heap"))
+		authed.Handle("GET /api/v1/system/pprof/goroutine", handleRuntimeProfile("goroutine"))
+	}
 
 	if cp != nil {
 		// System config mutations.

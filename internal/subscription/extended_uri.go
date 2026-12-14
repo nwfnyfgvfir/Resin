@@ -1,11 +1,15 @@
 package subscription
 
 import (
+	"encoding/json"
+	"fmt"
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/sagernet/sing/common/byteformats"
 )
 
 func parseExtendedProxyURI(line string) (ParsedNode, bool) {
@@ -40,7 +44,7 @@ func parseExtendedProxyURI(line string) (ParsedNode, bool) {
 
 	outbound := map[string]any{
 		"type":        scheme,
-		"tag":         defaultTag(decodeTag(u.Fragment), scheme, server, port),
+		"tag":         defaultTag(u.Fragment, scheme, server, port),
 		"server":      server,
 		"server_port": port,
 	}
@@ -107,6 +111,148 @@ func parseExtendedProxyURI(line string) (ParsedNode, bool) {
 		return ParsedNode{}, false
 	}
 	return buildParsedNode(outbound)
+}
+
+func exportExtendedProxyURI(scheme string, outbound map[string]any) (string, error) {
+	server, port, err := exportNodeEndpoint(outbound)
+	if err != nil {
+		return "", err
+	}
+	u := &url.URL{
+		Scheme:   scheme,
+		Host:     exportHostPort(server, port),
+		Fragment: exportNodeTag(outbound, scheme, server, port),
+	}
+	query := url.Values{}
+	password := getString(outbound, "password")
+	switch scheme {
+	case "anytls":
+		if strings.TrimSpace(password) == "" {
+			return "", fmt.Errorf("anytls outbound missing password")
+		}
+		u.User = url.User(password)
+		u.Path = "/"
+		for _, key := range []string{"idle_session_check_interval", "idle_session_timeout"} {
+			if value := getString(outbound, key); value != "" {
+				query.Set(key, value)
+			}
+		}
+		if value := getString(outbound, "min_idle_session"); value != "" {
+			if _, err := strconv.ParseUint(value, 10, 31); err != nil {
+				return "", fmt.Errorf("invalid anytls min_idle_session")
+			}
+			query.Set("min_idle_session", value)
+		}
+	case "tuic":
+		id, err := uuid.Parse(getString(outbound, "uuid"))
+		if err != nil || password == "" {
+			return "", fmt.Errorf("tuic share URI requires a valid UUID and password")
+		}
+		u.User = url.UserPassword(id.String(), password)
+		for _, key := range []string{"congestion_control", "udp_relay_mode", "heartbeat"} {
+			if value := getString(outbound, key); value != "" {
+				query.Set(key, value)
+			}
+		}
+		for _, key := range []string{"zero_rtt_handshake", "udp_over_stream"} {
+			if enabled, _ := getBool(outbound, key); enabled {
+				query.Set(key, "1")
+			}
+		}
+	case "hysteria":
+		if err := exportHysteriaQuery(outbound, query); err != nil {
+			return "", err
+		}
+	case "ssh":
+		for _, key := range []string{"private_key", "private_key_path", "private_key_passphrase", "host_key_algorithms", "client_version"} {
+			if len(getStringList(outbound, key)) != 0 {
+				return "", fmt.Errorf("ssh share URI cannot represent %s", key)
+			}
+		}
+		user := getString(outbound, "user")
+		if user == "" {
+			return "", fmt.Errorf("ssh share URI requires a username")
+		}
+		u.User = url.User(user)
+		if password != "" {
+			u.User = url.UserPassword(user, password)
+		}
+		if keys := getStringList(outbound, "host_key"); len(keys) != 0 {
+			query.Set("host_key", strings.Join(keys, ","))
+		}
+	}
+	if tls, ok := exportTLSConfig(outbound); ok {
+		// Don't silently replace a custom trust policy with system defaults.
+		for _, key := range []string{"certificate", "certificate_path", "certificate_public_key_sha256"} {
+			if len(getStringList(tls, key)) != 0 {
+				return "", fmt.Errorf("%s share URI cannot represent TLS %s", scheme, key)
+			}
+		}
+		if sni := strings.TrimSpace(getString(tls, "server_name")); sni != "" {
+			if scheme == "hysteria" {
+				query.Set("peer", sni)
+			} else {
+				query.Set("sni", sni)
+			}
+		}
+		for _, key := range []string{"insecure", "disable_sni"} {
+			if enabled, _ := getBool(tls, key); enabled {
+				query.Set(key, "1")
+			}
+		}
+		if alpn := exportTLSALPN(tls); alpn != "" {
+			query.Set("alpn", alpn)
+		}
+		if fingerprint := exportTLSFingerprint(tls); fingerprint != "" {
+			query.Set("fp", fingerprint)
+		}
+	}
+	u.RawQuery = query.Encode()
+	return u.String(), nil
+}
+
+func exportHysteriaQuery(outbound map[string]any, query url.Values) error {
+	for _, direction := range []string{"up", "down"} {
+		mbps, _ := getUint(outbound, direction+"_mbps")
+		if rate, ok := outbound[direction]; ok {
+			// Use the same unit parser as the sing-box Hysteria dialer.
+			raw, err := json.Marshal(rate)
+			var speed byteformats.NetworkBytesCompat
+			const bytesPerMbps = 1_000_000 / 8
+			if err != nil || json.Unmarshal(raw, &speed) != nil || speed.Value()%bytesPerMbps != 0 {
+				return fmt.Errorf("hysteria %s rate must be expressible in whole Mbps", direction)
+			}
+			if speed.Value() > 0 {
+				mbps = speed.Value() / bytesPerMbps
+			}
+		}
+		if mbps == 0 || mbps > 1<<31-1 {
+			return fmt.Errorf("hysteria share URI requires a positive %s rate in Mbps", direction)
+		}
+		query.Set(direction+"mbps", strconv.FormatUint(mbps, 10))
+	}
+	auth := getString(outbound, "auth_str")
+	if auth == "" && getString(outbound, "auth") != "" {
+		decoded, ok := decodeBase64Relaxed(getString(outbound, "auth"))
+		if !ok || !utf8.Valid(decoded) {
+			return fmt.Errorf("hysteria share URI requires text authentication")
+		}
+		auth = string(decoded)
+	}
+	if auth != "" {
+		query.Set("auth", auth)
+	}
+	if obfs := getString(outbound, "obfs"); obfs != "" {
+		query.Set("obfs", "xplus")
+		query.Set("obfsParam", obfs)
+	}
+	if ports := getStringList(outbound, "server_ports"); len(ports) > 0 {
+		query.Set("mport", strings.Join(ports, ","))
+	}
+	if interval := getString(outbound, "hop_interval"); interval != "" {
+		query.Set("hopInterval", interval)
+	}
+	return nil
 }
 
 func proxyURIUserInfo(user *url.Userinfo) string {

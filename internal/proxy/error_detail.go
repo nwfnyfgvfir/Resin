@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"runtime"
 	"strings"
 	"syscall"
 )
@@ -122,6 +123,16 @@ func extractErrnoCode(err error) string {
 }
 
 func normalizeErrno(errno syscall.Errno) string {
+	// Winsock's native reset/abort codes differ from Go's portable errno
+	// constants. Use the same client disconnect classification on Windows.
+	if runtime.GOOS == "windows" {
+		switch errno {
+		case 10054: // WSAECONNRESET
+			return "ECONNRESET"
+		case 10053: // WSAECONNABORTED
+			return "ECONNABORTED"
+		}
+	}
 	switch errno {
 	case syscall.ECONNREFUSED:
 		return "ECONNREFUSED"

@@ -46,7 +46,79 @@ func parseWireGuardURI(u *url.URL, query url.Values, server string, port uint64)
 	if query.Get("fm") != "" {
 		return ParsedNode{}, false
 	}
-	return wireGuardEndpoint(defaultTag(decodeTag(u.Fragment), "wireguard", server, port), privateKey, localAddresses, query.Get("mtu"), []map[string]any{peer})
+	return wireGuardEndpoint(defaultTag(u.Fragment, "wireguard", server, port), privateKey, localAddresses, query.Get("mtu"), []map[string]any{peer})
+}
+
+func exportWireGuardURI(outbound map[string]any) (string, error) {
+	// Both sing-box endpoint subscriptions and Clash outbounds can have a
+	// peer list. A share URI has exactly one host, so never drop extra peers.
+	peer := outbound
+	if raw, ok := outbound["peers"]; ok {
+		peers, ok := raw.([]any)
+		if !ok || len(peers) != 1 {
+			return "", fmt.Errorf("wireguard share URI requires exactly one peer")
+		}
+		peer, ok = peers[0].(map[string]any)
+		if !ok {
+			return "", fmt.Errorf("invalid wireguard peer")
+		}
+	}
+	server := getString(peer, "address", "server")
+	port, _ := getUint(peer, "port", "server_port")
+	privateKey := wireGuardKey(getString(outbound, "private_key"))
+	publicKey := wireGuardKey(firstNonEmpty(getString(peer, "public_key"), getString(outbound, "peer_public_key")))
+	addresses := wireGuardPrefixes(getStringList(outbound, "address", "local_address"))
+	if server == "" || port == 0 || port > 65535 || privateKey == "" || publicKey == "" || len(addresses) == 0 {
+		return "", fmt.Errorf("wireguard share URI requires a valid peer, keys and local addresses")
+	}
+	query := url.Values{}
+	query.Set("publickey", publicKey)
+	query.Set("address", strings.Join(addresses, ","))
+	if key := firstNonEmpty(getString(peer, "pre_shared_key"), getString(outbound, "pre_shared_key")); key != "" {
+		key = wireGuardKey(key)
+		if key == "" {
+			return "", fmt.Errorf("invalid wireguard pre-shared key")
+		}
+		query.Set("presharedkey", key)
+	}
+	if allowed := getStringList(peer, "allowed_ips"); len(allowed) > 0 {
+		prefixes := wireGuardPrefixes(allowed)
+		if len(prefixes) == 0 {
+			return "", fmt.Errorf("invalid wireguard allowed IPs")
+		}
+		query.Set("allowed_ips", strings.Join(prefixes, ","))
+	}
+	if mtu, ok := getUint(outbound, "mtu"); ok && mtu != 0 {
+		if mtu > 65535 {
+			return "", fmt.Errorf("invalid wireguard MTU")
+		}
+		query.Set("mtu", strconv.FormatUint(mtu, 10))
+	}
+	if interval, ok := getUint(peer, "persistent_keepalive_interval"); ok {
+		if interval > 65535 {
+			return "", fmt.Errorf("invalid wireguard keepalive")
+		}
+		query.Set("persistent_keepalive_interval", strconv.FormatUint(interval, 10))
+	}
+	reserved := peer
+	if _, ok := peer["reserved"]; !ok {
+		reserved = outbound
+	}
+	if _, ok := reserved["reserved"]; ok {
+		value, ok := getUint8Array(reserved, "reserved")
+		if !ok || len(value) != 3 {
+			return "", fmt.Errorf("invalid wireguard reserved bytes")
+		}
+		query.Set("reserved", fmt.Sprintf("%d,%d,%d", value[0], value[1], value[2]))
+	}
+	u := url.URL{
+		Scheme:   "wireguard",
+		User:     url.User(privateKey),
+		Host:     exportHostPort(server, port),
+		RawQuery: query.Encode(),
+		Fragment: exportNodeTag(outbound, "wireguard", server, port),
+	}
+	return u.String(), nil
 }
 
 func parseWireGuardConf(text string) ([]ParsedNode, bool, error) {

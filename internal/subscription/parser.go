@@ -2129,7 +2129,7 @@ func parseProxyURI(uri string) (ParsedNode, bool) {
 	if scheme != "https" && strings.TrimSpace(u.RawQuery) != "" {
 		return ParsedNode{}, false
 	}
-	tag := decodeTag(u.Fragment)
+	tag := u.Fragment
 	defaultTagProto := nodeType
 	if scheme == "https" {
 		defaultTagProto = scheme
@@ -2567,7 +2567,7 @@ func parseVmess1URI(uri string) (ParsedNode, bool) {
 	}
 
 	port := uriPortOrDefault(u, 443)
-	tag := decodeTag(u.Fragment)
+	tag := u.Fragment
 	if tag == "" {
 		tag = defaultTag("", "vmess", server, port)
 	}
@@ -3249,7 +3249,7 @@ func parseVlessURI(uri string) (ParsedNode, bool) {
 	}
 
 	port := uriPortOrDefault(u, 443)
-	tag := decodeTag(u.Fragment)
+	tag := u.Fragment
 	if tag == "" {
 		tag = defaultTag("", "vless", server, port)
 	}
@@ -3362,7 +3362,7 @@ func parseTrojanURI(uri string) (ParsedNode, bool) {
 	}
 
 	port := uriPortOrDefault(u, 443)
-	tag := decodeTag(u.Fragment)
+	tag := u.Fragment
 	if tag == "" {
 		tag = defaultTag("", "trojan", server, port)
 	}
@@ -3469,7 +3469,7 @@ func parseHysteria2URI(uri string) (ParsedNode, bool) {
 	}
 
 	port := uriPortOrDefault(u, 443)
-	tag := decodeTag(u.Fragment)
+	tag := u.Fragment
 	if tag == "" {
 		tag = defaultTag("", "hysteria2", server, port)
 	}
@@ -4640,7 +4640,8 @@ func ExportNodeAsURI(raw json.RawMessage) (string, error) {
 }
 
 func exportOutboundAsURI(outbound map[string]any) (string, error) {
-	switch strings.ToLower(strings.TrimSpace(getString(outbound, "type"))) {
+	scheme := strings.ToLower(strings.TrimSpace(getString(outbound, "type")))
+	switch scheme {
 	case "vmess":
 		return exportVMessOutboundURI(outbound)
 	case "vless":
@@ -4651,6 +4652,12 @@ func exportOutboundAsURI(outbound map[string]any) (string, error) {
 		return exportShadowsocksOutboundURI(outbound)
 	case "hysteria2", "hy2":
 		return exportHysteria2OutboundURI(outbound)
+	case "anytls", "tuic", "hysteria", "ssh":
+		return exportExtendedProxyURI(scheme, outbound)
+	case "wireguard":
+		return exportWireGuardURI(outbound)
+	case "shadowtls", "tor", "naive":
+		return "", fmt.Errorf("%s requires a configuration file, no standalone share URI is supported", scheme)
 	case "socks":
 		return exportSocksOutboundURI(outbound)
 	case "http":
@@ -4883,7 +4890,6 @@ func exportHysteria2OutboundURI(outbound map[string]any) (string, error) {
 	}
 	tag := exportNodeTag(outbound, "hysteria2", server, port)
 	query := url.Values{}
-	query.Set("password", password)
 	if ports := getStringList(outbound, "server_ports"); len(ports) > 0 {
 		query.Set("ports", strings.Join(ports, ","))
 	}
@@ -4929,6 +4935,7 @@ func exportHysteria2OutboundURI(outbound map[string]any) (string, error) {
 	}
 	u := &url.URL{
 		Scheme:   "hy2",
+		User:     url.User(password),
 		Host:     exportHostPort(server, port),
 		RawQuery: query.Encode(),
 		Fragment: tag,
@@ -4942,19 +4949,19 @@ func exportSocksOutboundURI(outbound map[string]any) (string, error) {
 		return "", err
 	}
 	tag := exportNodeTag(outbound, "socks", server, port)
+	scheme := "socks5"
+	switch version := getString(outbound, "version"); version {
+	case "4", "4a":
+		scheme = "socks" + version
+	case "", "5":
+	default:
+		return "", fmt.Errorf("unsupported SOCKS version")
+	}
 	u := &url.URL{
-		Scheme:   "socks5",
+		Scheme:   scheme,
+		User:     exportProxyUser(outbound),
 		Host:     exportHostPort(server, port),
 		Fragment: tag,
-	}
-	username := strings.TrimSpace(getString(outbound, "username"))
-	password := getString(outbound, "password")
-	if username != "" {
-		if password != "" {
-			u.User = url.UserPassword(username, password)
-		} else {
-			u.User = url.User(username)
-		}
 	}
 	return u.String(), nil
 }
@@ -4978,27 +4985,30 @@ func exportHTTPOutboundURI(outbound map[string]any) (string, error) {
 	}
 	u := &url.URL{
 		Scheme:   scheme,
+		User:     exportProxyUser(outbound),
 		Host:     exportHostPort(server, port),
 		RawQuery: query.Encode(),
 		Fragment: tag,
 	}
-	username := strings.TrimSpace(getString(outbound, "username"))
-	password := getString(outbound, "password")
-	if username != "" {
-		if password != "" {
-			u.User = url.UserPassword(username, password)
-		} else {
-			u.User = url.User(username)
-		}
-	}
 	return u.String(), nil
+}
+
+func exportProxyUser(outbound map[string]any) *url.Userinfo {
+	username := strings.TrimSpace(getString(outbound, "username"))
+	if password := getString(outbound, "password"); password != "" {
+		return url.UserPassword(username, password)
+	}
+	if username != "" {
+		return url.User(username)
+	}
+	return nil
 }
 
 func exportNodeEndpoint(outbound map[string]any) (string, uint64, error) {
 	server := strings.TrimSpace(getString(outbound, "server"))
-	port, ok := getUint(outbound, "server_port", "port")
-	if server == "" || !ok || port == 0 {
-		return "", 0, fmt.Errorf("outbound missing server or port")
+	port, err := strconv.ParseUint(strings.TrimSpace(getString(outbound, "server_port", "port")), 10, 16)
+	if server == "" || err != nil || port == 0 {
+		return "", 0, fmt.Errorf("outbound requires a server and a valid port")
 	}
 	return server, port, nil
 }

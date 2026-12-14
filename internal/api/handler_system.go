@@ -2,11 +2,28 @@ package api
 
 import (
 	"net/http"
+	"runtime/pprof"
 	"sync/atomic"
 
 	"github.com/Resinat/Resin/internal/config"
 	"github.com/Resinat/Resin/internal/service"
 )
+
+// Only serve binary snapshots for explicitly registered profiles. Do not
+// install the net/http/pprof debug routes on the process-wide default mux.
+func handleRuntimeProfile(name string) http.HandlerFunc {
+	profile := pprof.Lookup(name)
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", "attachment; filename="+name+".pprof")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if r.Method == http.MethodHead {
+			return
+		}
+		_ = profile.WriteTo(w, 0)
+	}
+}
 
 type systemEnvConfigResponse struct {
 	CacheDir                                        string          `json:"cache_dir"`
