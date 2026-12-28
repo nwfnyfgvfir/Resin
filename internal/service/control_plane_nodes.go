@@ -2,10 +2,13 @@ package service
 
 import (
 	"encoding/base64"
+	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Resinat/Resin/internal/geoip"
 	"github.com/Resinat/Resin/internal/node"
 	"github.com/Resinat/Resin/internal/probe"
 	"github.com/Resinat/Resin/internal/subscription"
@@ -26,12 +29,19 @@ type NodeFilters struct {
 	CircuitOpen    *bool
 	HasOutbound    *bool
 	EgressIP       *string
+	ASCategory     string
 	ProbedSince    *time.Time
 	TagKeyword     *string
 }
 
 // ListNodes returns nodes from the pool with optional filters.
 func (s *ControlPlaneService) ListNodes(filters NodeFilters) ([]NodeSummary, error) {
+	switch filters.ASCategory {
+	case "", "isp", "hosting":
+	default:
+		return nil, invalidArg("as_category must be isp or hosting")
+	}
+
 	var subLookup node.SubLookupFunc
 	if s != nil && s.Pool != nil {
 		subLookup = s.Pool.MakeSubLookup()
@@ -118,6 +128,14 @@ func (s *ControlPlaneService) ListNodes(filters NodeFilters) ([]NodeSummary, err
 
 	if result == nil {
 		result = []NodeSummary{}
+	}
+	// Resolve only candidates that passed the other filters. The API must
+	// compute totals and paginate the matching set, not just the current page.
+	if filters.ASCategory != "" {
+		s.EnrichNodeNetworks(result)
+		result = slices.DeleteFunc(result, func(n NodeSummary) bool {
+			return n.ASCategory != filters.ASCategory
+		})
 	}
 	return result, nil
 }
@@ -209,6 +227,40 @@ func (s *ControlPlaneService) nodeEntryMatchesFilters(
 	return true
 }
 
+func (s *ControlPlaneService) egressNetwork(ip string) geoip.Network {
+	if s.GeoIP == nil || ip == "" {
+		return geoip.Network{}
+	}
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return geoip.Network{}
+	}
+	return s.GeoIP.LookupNetwork(addr)
+}
+
+func (n *NodeSummary) setNetwork(network geoip.Network) {
+	n.ASN = network.ASN
+	n.ASOrganization = network.Organization
+	n.ASCategory = network.Category
+}
+
+// EnrichNodeNetworks resolves each distinct egress IP once per request.
+func (s *ControlPlaneService) EnrichNodeNetworks(nodes []NodeSummary) {
+	if s.GeoIP == nil || len(nodes) == 0 {
+		return
+	}
+	seen := make(map[string]geoip.Network)
+	for i := range nodes {
+		ip := nodes[i].EgressIP
+		network, ok := seen[ip]
+		if !ok {
+			network = s.egressNetwork(ip)
+			seen[ip] = network
+		}
+		nodes[i].setNetwork(network)
+	}
+}
+
 // GetNode returns a single node by hash.
 func (s *ControlPlaneService) GetNode(hashStr string) (*NodeSummary, error) {
 	h, err := node.ParseHex(hashStr)
@@ -220,6 +272,7 @@ func (s *ControlPlaneService) GetNode(hashStr string) (*NodeSummary, error) {
 		return nil, notFound("node not found")
 	}
 	ns := s.nodeEntryToSummary(h, entry)
+	ns.setNetwork(s.egressNetwork(ns.EgressIP))
 	return &ns, nil
 }
 

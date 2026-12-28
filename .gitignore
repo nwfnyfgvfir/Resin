@@ -12,6 +12,11 @@ start-instance.sh
 .workbuddy-ai/
 
 # Local test output
+/cmd/**/*_test.go
+/internal/**/*_test.go
+/*.pprof
+/coverage.html
+/test-*.log
 /coverage.out
 /*.test
 /*.test.exe

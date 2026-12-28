@@ -45,6 +45,11 @@ function normalizeNode(raw: ApiNodeSummary): NodeSummary {
     last_error: raw.last_error || "",
     circuit_open_since: raw.circuit_open_since || "",
     egress_ip: raw.egress_ip || "",
+    asn: typeof raw.asn === "number" && Number.isInteger(raw.asn) && raw.asn > 0 ? raw.asn : undefined,
+    as_organization: raw.as_organization?.trim() || undefined,
+    as_category: raw.as_category === "isp" || raw.as_category === "hosting" || raw.as_category === "other"
+      ? raw.as_category
+      : undefined,
     region: raw.region || "",
     last_egress_update: raw.last_egress_update || "",
     last_latency_probe_attempt: raw.last_latency_probe_attempt || "",
@@ -84,6 +89,7 @@ export async function listNodes(filters: NodeListQuery): Promise<PageResponse<No
   appendIfNotEmpty("tag_keyword", filters.tag_keyword);
   appendIfNotEmpty("region", filters.region?.toLowerCase());
   appendIfNotEmpty("egress_ip", filters.egress_ip);
+  appendIfNotEmpty("as_category", filters.as_category);
   appendIfNotEmpty("probed_since", filters.probed_since);
 
   if (filters.circuit_open !== undefined) {

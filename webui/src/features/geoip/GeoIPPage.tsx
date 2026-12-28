@@ -57,16 +57,21 @@ export function GeoIPPage() {
 
   const updateMutation = useMutation({
     mutationFn: updateGeoIPNow,
-    onSuccess: async () => {
-      await statusQuery.refetch();
-      showToast("success", t("GeoIP 数据库更新任务已执行"));
-    },
-    onError: (error) => {
-      showToast("error", formatApiErrorMessage(error, t));
+    onSettled: async (_, error, target) => {
+      const result = await statusQuery.refetch();
+      if (result.data?.as_category_update_failed && (target === "as_category" || !error)) {
+        showToast("error", t("网络分类更新失败，已保留原有数据"));
+      } else if (error) {
+        showToast("error", formatApiErrorMessage(error, t));
+      } else {
+        showToast("success", target === "as_category" ? t("网络分类已是最新版本") : t("GeoIP 数据库更新任务已执行"));
+      }
     },
   });
 
   const status = statusQuery.data;
+  const checkingCategories = updateMutation.isPending && updateMutation.variables === "as_category";
+  const updatingAll = updateMutation.isPending && updateMutation.variables === "all";
   const hasDBTime = Boolean(status?.db_mtime);
   const hasNextSchedule = Boolean(status?.next_scheduled_update);
 
@@ -132,15 +137,30 @@ export function GeoIPPage() {
                 <span>{t("下次计划更新")}</span>
                 <p>{hasNextSchedule ? formatDateTime(status?.next_scheduled_update || "") : "-"}</p>
               </div>
+              <div className="geoip-kv geoip-category-status">
+                <div>
+                  <span>{t("IPverse 网络分类 · 每小时检查")}</span>
+                  <p>{status?.as_category_checked_at
+                    ? t("上次检查成功 {{time}}", { time: formatDateTime(status.as_category_checked_at) })
+                    : t("等待首次检查")}</p>
+                </div>
+                <Button size="sm" variant="secondary" onClick={() => updateMutation.mutate("as_category")} disabled={updateMutation.isPending}>
+                  <RefreshCw size={14} className={checkingCategories ? "spin" : undefined} />
+                  {checkingCategories ? t("更新中...") : t("检查更新")}
+                </Button>
+                {status?.as_category_update_failed && (
+                  <small className="field-error">{t("网络分类更新失败，已保留原有数据")}</small>
+                )}
+              </div>
             </div>
 
             <div className="geoip-actions">
               <Badge variant={statusVariant(hasDBTime)}>
                 {hasDBTime ? t("数据库已加载") : t("数据库未加载")}
               </Badge>
-              <Button size="sm" variant="secondary" onClick={() => void updateMutation.mutateAsync()} disabled={updateMutation.isPending}>
-                <ArrowDownToLine size={14} className={updateMutation.isPending ? "spin" : undefined} />
-                {updateMutation.isPending ? t("更新中...") : t("立即更新")}
+              <Button size="sm" variant="secondary" onClick={() => updateMutation.mutate("all")} disabled={updateMutation.isPending}>
+                <ArrowDownToLine size={14} className={updatingAll ? "spin" : undefined} />
+                {updatingAll ? t("更新中...") : t("立即更新")}
               </Button>
             </div>
           </Card>

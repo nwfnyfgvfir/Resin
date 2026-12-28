@@ -1,13 +1,15 @@
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createColumnHelper } from "@tanstack/react-table";
-import { AlertTriangle, Download, Eraser, Eye, Filter, Info, Pencil, Plus, RefreshCw, Search, Sparkles, Trash2, Upload, X } from "lucide-react";
+import { AlertTriangle, Download, Eraser, Eye, Filter, Info, Pencil, Plus, RefreshCw, Search, Rss, Trash2, Upload, X } from "lucide-react";
 import { type ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useForm } from "react-hook-form";
 import { Link } from "react-router-dom";
 import { z } from "zod";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
+import { EmptyState } from "../../components/ui/EmptyState";
+import { LoadingSkeleton } from "../../components/ui/LoadingSkeleton";
 import { Card } from "../../components/ui/Card";
 import { DataTable } from "../../components/ui/DataTable";
 import { Input } from "../../components/ui/Input";
@@ -86,6 +88,14 @@ const SUBSCRIPTION_EPHEMERAL_HINT = "临时订阅的非健康节点会在一段�
 const SUBSCRIPTION_BACKUP_FILENAME = "resin-subscriptions-backup.json";
 const SUBSCRIPTION_INCREMENTAL_HINT = "开启后刷新时保留当前仍存活的旧节点，仅清理失效旧节点，并合并新订阅内容；关闭后仅保留刷新后的订阅内容。";
 
+function defaultSubscriptionName() {
+  const now = new Date();
+  const pad = (value: number) => String(value).padStart(2, "0");
+  const date = [now.getFullYear(), pad(now.getMonth() + 1), pad(now.getDate())].join("-");
+  const time = [now.getHours(), now.getMinutes(), now.getSeconds()].map(pad).join(":");
+  return `${date} ${time}`;
+}
+
 function extractHostname(url: string): string {
   try {
     return new URL(url).hostname;
@@ -161,6 +171,7 @@ export function SubscriptionPage() {
   const [selectedSubscriptionIds, setSelectedSubscriptionIds] = useState<Set<string>>(() => new Set());
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [createModalOpen, setCreateModalOpen] = useState(false);
+  const generatedName = useRef("");
   const [batchCleanupIds, setBatchCleanupIds] = useState<string[] | null>(null);
   const [pendingRefreshIds, setPendingRefreshIds] = useState<Set<string>>(() => new Set());
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -563,6 +574,16 @@ export function SubscriptionPage() {
     },
   });
 
+  const openCreateModal = () => {
+    const name = createForm.getValues("name");
+    if (!name.trim() || name === generatedName.current) {
+      generatedName.current = defaultSubscriptionName();
+      createForm.setValue("name", generatedName.current);
+      createForm.clearErrors("name");
+    }
+    setCreateModalOpen(true);
+  };
+
   const onCreateSubmit = createForm.handleSubmit(async (values) => {
     const payload = {
       name: values.name.trim(),
@@ -737,6 +758,7 @@ export function SubscriptionPage() {
           <button
             type="button"
             className="table-record-title subscriptions-name-cell"
+            title={info.getValue()}
             onClick={(event) => {
               event.stopPropagation();
               openDrawer(info.row.original);
@@ -885,6 +907,14 @@ export function SubscriptionPage() {
     ]
   );
 
+  const filtered = Boolean(search.trim() || enabledFilter !== "all");
+  const clearFilters = () => {
+    setSearch("");
+    setEnabledFilter("all");
+    setSelectedSubscriptionIds(new Set());
+    setPage(0);
+  };
+
   return (
     <section className="platform-page subscriptions-page" data-has-selection={selectedCount > 0}>
       <header className="module-header">
@@ -944,31 +974,8 @@ export function SubscriptionPage() {
                 void handleImportFileChange(event);
               }}
             />
-            <div className="subscription-batch-actions">
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={handleBatchCleanup}
-                disabled={!selectedCount || isDeletePending || cleanupCircuitOpenNodesMutation.isPending}
-                title={t("清理勾选订阅中的失效节点，保留健康和待测节点")}
-              >
-                <Eraser size={16} />
-                {batchCleanupMutation.isPending ? t("清理中...") : selectedCount
-                  ? t("批量清理失效节点（{{count}}）", { count: selectedCount })
-                  : t("批量清理失效节点")}
-              </Button>
-              <Button
-                variant="danger"
-                size="sm"
-                onClick={() => void handleBatchDelete()}
-                disabled={!selectedCount || isDeletePending}
-              >
-                <Trash2 size={16} />
-                {selectedCount ? t("删除选中（{{count}}）", { count: selectedCount }) : t("批量删除")}
-              </Button>
-            </div>
             <div className="subscription-list-actions">
-              <Button variant="secondary" size="sm" onClick={() => setCreateModalOpen(true)}>
+              <Button variant="primary" size="sm" onClick={openCreateModal}>
                 <Plus size={16} />
                 {t("新建")}
               </Button>
@@ -990,7 +997,26 @@ export function SubscriptionPage() {
       </Card>
 
       <Card className="platform-cards-container subscriptions-table-card">
-        {subscriptionsQuery.isLoading ? <p className="muted">{t("正在加载订阅数据...")}</p> : null}
+        {selectedCount > 0 && (
+          <div className="subscription-batch-actions">
+            <span>{t("已选 {{count}} 个订阅", { count: selectedCount })}</span>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={handleBatchCleanup}
+              disabled={isDeletePending || cleanupCircuitOpenNodesMutation.isPending}
+              title={t("清理勾选订阅中的失效节点，保留健康和待测节点")}
+            >
+              <Eraser size={16} />
+              {batchCleanupMutation.isPending ? t("清理中...") : t("批量清理失效节点（{{count}}）", { count: selectedCount })}
+            </Button>
+            <Button variant="danger" size="sm" onClick={() => void handleBatchDelete()} disabled={isDeletePending}>
+              <Trash2 size={16} />
+              {t("删除选中（{{count}}）", { count: selectedCount })}
+            </Button>
+          </div>
+        )}
+        {subscriptionsQuery.isLoading ? <LoadingSkeleton label={t("正在加载订阅数据...")} rows={4} /> : null}
 
         {subscriptionsQuery.isError ? (
           <div className="callout callout-error">
@@ -999,11 +1025,13 @@ export function SubscriptionPage() {
           </div>
         ) : null}
 
-        {!subscriptionsQuery.isLoading && !subscriptions.length ? (
-          <div className="empty-box">
-            <Sparkles size={16} />
-            <p>{t("没有匹配的订阅")}</p>
-          </div>
+        {subscriptionsQuery.isSuccess && !subscriptions.length ? (
+          <EmptyState
+            icon={Rss}
+            message={t("没有匹配的订阅")}
+            action={filtered ? t("重置筛选") : t("新建订阅")}
+            onAction={filtered ? clearFilters : () => setCreateModalOpen(true)}
+          />
         ) : null}
 
         {subscriptions.length ? (

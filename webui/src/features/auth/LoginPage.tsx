@@ -1,5 +1,5 @@
 import { zodResolver } from "@hookform/resolvers/zod";
-import { Eye, EyeOff, Info, ShieldCheck } from "lucide-react";
+import { Eye, EyeOff, Info } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useForm } from "react-hook-form";
 import { useLocation, useNavigate } from "react-router-dom";
@@ -8,6 +8,7 @@ import { Card } from "../../components/ui/Card";
 import { Input } from "../../components/ui/Input";
 import { Button } from "../../components/ui/Button";
 import { LanguageSwitcher } from "../../components/LanguageSwitcher";
+import { ThemeSwitcher } from "../../components/ThemeSwitcher";
 import { useAuthStore } from "./auth-store";
 import { apiRequest, ApiError } from "../../lib/api-client";
 import { useI18n } from "../../i18n";
@@ -101,12 +102,10 @@ export function LoginPage() {
       <Card className="login-card">
         <div className="login-header">
           <div className="brand-logo" aria-hidden="true">
-            <ShieldCheck size={18} />
+            <img src={`${import.meta.env.BASE_URL}vite.svg`} alt="" />
           </div>
-          <div className="login-heading-copy">
-            <h1 className="login-title">{t("管理员登录")}</h1>
-          </div>
-          <LanguageSwitcher className="login-locale" />
+          <span className="brand-title">Resin</span>
+          <h1 className="login-title">{t("管理员登录")}</h1>
         </div>
 
         <form className="login-form" onSubmit={onSubmit}>
@@ -149,6 +148,10 @@ export function LoginPage() {
             {isSubmitting ? t("校验中...") : t("进入控制台")}
           </Button>
         </form>
+        <div className="login-preferences">
+          <ThemeSwitcher />
+          <LanguageSwitcher className="login-locale" />
+        </div>
       </Card>
     </main>
   );

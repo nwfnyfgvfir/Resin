@@ -1,11 +1,13 @@
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, Info, Plus, RefreshCw, Search, Sparkles, X } from "lucide-react";
+import { AlertTriangle, Info, Plus, RefreshCw, Search, Server, X } from "lucide-react";
 import { useState } from "react";
 import { useForm } from "react-hook-form";
 import { useNavigate } from "react-router-dom";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
+import { EmptyState } from "../../components/ui/EmptyState";
+import { LoadingSkeleton } from "../../components/ui/LoadingSkeleton";
 import { Card } from "../../components/ui/Card";
 import { Input } from "../../components/ui/Input";
 import { OffsetPagination } from "../../components/ui/OffsetPagination";
@@ -104,6 +106,11 @@ export function PlatformPage() {
     setPage(0);
   };
 
+  const clearSearch = () => {
+    setSearch("");
+    setPage(0);
+  };
+
   return (
     <section className="platform-page">
       <header className="module-header">
@@ -121,7 +128,7 @@ export function PlatformPage() {
             <h3>{t("平台列表")}</h3>
             <p>{t("共 {{count}} 个平台", { count: totalPlatforms })}</p>
           </div>
-          <div style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
+          <div className="platform-toolbar">
             <label className="search-box" htmlFor="platform-search" style={{ maxWidth: 200, margin: 0, gap: 6 }}>
               <Search size={16} />
               <Input
@@ -136,7 +143,7 @@ export function PlatformPage() {
               />
             </label>
             <Button
-              variant="secondary"
+              variant="primary"
               size="sm"
               onClick={() => setCreateModalOpen(true)}
             >
@@ -156,8 +163,8 @@ export function PlatformPage() {
         </div>
       </Card>
 
-      <Card className="platform-cards-container">
-        {platformsQuery.isLoading ? <p className="muted">{t("正在加载平台数据...")}</p> : null}
+      <div className="platform-results">
+        {platformsQuery.isLoading ? <LoadingSkeleton label={t("正在加载平台数据...")} rows={4} /> : null}
 
         {platformsQuery.isError ? (
           <div className="callout callout-error">
@@ -166,11 +173,13 @@ export function PlatformPage() {
           </div>
         ) : null}
 
-        {!platformsQuery.isLoading && !platforms.length ? (
-          <div className="empty-box">
-            <Sparkles size={16} />
-            <p>{t("没有匹配的平台")}</p>
-          </div>
+        {platformsQuery.isSuccess && !platforms.length ? (
+          <EmptyState
+            icon={Server}
+            message={t("没有匹配的平台")}
+            action={search.trim() ? t("重置筛选") : t("新建平台")}
+            onAction={search.trim() ? clearSearch : () => setCreateModalOpen(true)}
+          />
         ) : null}
 
         <div className="platform-card-grid">
@@ -228,7 +237,7 @@ export function PlatformPage() {
           onPageChange={setPage}
           onPageSizeChange={changePageSize}
         />
-      </Card>
+      </div>
 
       {createModalOpen ? (
         <div className="modal-overlay" role="dialog" aria-modal="true">

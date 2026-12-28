@@ -18,7 +18,7 @@
   left: 0;
   right: 0;
   bottom: 0;
-  background-color: rgba(37, 72, 120, 0.14);
+  background-color: var(--switch-track);
   transition: 0.2s;
   border-radius: 20px;
 }
@@ -30,18 +30,19 @@
   width: 16px;
   left: 2px;
   bottom: 2px;
-  background-color: white;
+  background-color: var(--on-action);
   transition: 0.2s;
   border-radius: 50%;
   box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
 }
 
 .switch-input:checked + .switch-slider {
-  background-color: var(--primary);
+  background-color: var(--action);
 }
 
 .switch-input:focus-visible + .switch-slider {
-  box-shadow: 0 0 0 2px rgba(20, 112, 255, 0.38);
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
 }
 
 .switch-input:checked + .switch-slider:before {

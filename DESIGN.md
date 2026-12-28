@@ -469,7 +469,10 @@ ProbeManager 采用 **双优先级队列 + 固定 worker 池** 的调度模型�
 Resin 内置了 GeoIP 服务，用于支持 Platform 的 RegionFilters 功能。
 
 ### 数据源与更新
-* **数据格式**：使用通用 `mmdb` 格式（默认文件 `country.mmdb`）。
+* 区域解析使用 `country.mmdb`。节点池另用 [MaxMind GeoLite2 ASN](https://dev.maxmind.com/geoip/docs/databases/asn/) 数据库 `GeoLite2-ASN.mmdb` 在本地查询网络归属，查询时不会把出口 IP 发送给数据源。
+* 两个 MMDB 库共用更新计划，各自校验和加载。ASN 更新失败时继续使用上次成功加载的数据。首次下载前，网络类型为未知，按机房或 ISP 筛选时不会命中。其他筛选和路由不依赖 ASN 库。
+* 网络类型取自 [IPverse as-metadata](https://github.com/ipverse/as-metadata#as-category-and-network-role) 的 `metadata.category`（CC0-1.0）。启动时优先读取本地分类缓存，缺失或损坏时使用[内置快照](https://github.com/ipverse/as-metadata/tree/e59a4d9c17deac1810f51e795be2dce592e16694)。
+* 服务在启动时、每小时及 GeoIP 更新时检查 GitHub 上 `as.json` 的 Git blob ID。可在「资源」页点击 IPverse 旁的「检查更新」单独检查分类。版本变化才下载 ZIP 包，逐条读取其中的 `as.json`，校验文件大小、对象 ID 和分类内容。服务将每个 ASN 的分类压缩为两位，原子写入缓存目录下的 `as_categories.json` 后立即切换。失败时保留现有数据，无需重启或重建镜像。
 * **数据源**：默认从 `MetaCubeX/meta-rules-dat` GitHub Release 获取。下载到 Cache Dir。
 * **自动更新**：
     * **调度**：支持 Cron 表达式配置更新时间（默认每天 07:00）。启动时检查 geoip 的 mtime 确认是否需要更新，启动后按照 CRON 更新。时区使用本地时间。
@@ -1650,6 +1653,10 @@ Body：
 
 #### Node 摘要模型
 
+节点列表和单节点详情可返回 `asn`（自治系统编号，整数）、`as_organization`（所属组织）和 `as_category`（网络类型）。查不到的字段会省略。默认只查询当前页的网络信息。指定网络类型时，先应用其他条件，再按出口 IP 去重查询和筛选，最后统计、排序和分页。
+
+`as_category` 按自治系统的主营业务分类。`isp` 包括固定和移动接入，`hosting` 包括托管、云服务和内容分发，`other` 包括企业、非营利组织、教育科研和政府网络。未分类时界面显示「未知」。同一自治系统可经营多种业务，不能据此确认某个 IP 是否为家宽。
+
 ```json
 {
   "node_hash": "....",
@@ -1696,6 +1703,7 @@ Query：
 * `circuit_open`：true|false（可选）
 * `has_outbound`：true|false（可选）
 * `egress_ip`：IP 地址（可选）
+* `as_category`：`hosting`（机房）或 `isp`（互联网接入服务商）。留空时包含所有类型及未知网络。
 * `probed_since`：RFC3339Nano（可选），按节点 `LastLatencyProbeAttempt` 过滤
 * `sort_by`：排序字段（可选）
 * `sort_order`：`asc` 或 `desc`（可选）
@@ -2019,9 +2027,12 @@ Query（建议）：
 ```json
 {
   "db_mtime": "2026-02-12T07:00:00Z",
-  "next_scheduled_update": "2026-02-13T07:00:00Z"
+  "next_scheduled_update": "2026-02-13T07:00:00Z",
+  "as_category_checked_at": "2026-02-12T08:00:00Z"
 }
 ```
+
+`as_category_checked_at` 是本次运行期间最近一次成功检查网络分类版本的时间，首次成功前省略。最近一次检查或更新失败时额外返回 `as_category_update_failed: true`。`next_scheduled_update` 指 MMDB 更新计划。
 
 #### GeoIP 查询（调试）
 
@@ -2056,7 +2067,7 @@ Query（建议）：
 #### 触发 GeoIP 立即更新（Action）
 
 **POST** `/geoip/actions/update-now`
-API 阻塞到更新完成
+API 阻塞到更新完成。默认更新 MMDB 并检查 IPverse，分类更新结果可从 `/geoip/status` 单独读取。指定 `?target=as_category` 时仅检查并更新网络分类，跳过 MMDB 下载。
 
 请求体：无。
 
@@ -2501,7 +2512,7 @@ WebUI 分为登录态与控制台态。未登录时进入登录页；登录后�
 
 中部为节点表格，展示节点标签、出口、延迟、探测时间、失败次数、状态、创建时间等，并支持分页。
 
-点击表格行打开节点详情 Drawer，展示节点状态、别名标签与运维操作（出口探测、延迟探测）。
+出口 IP 下方显示网络所属组织，只有编号时显示 `AS` 加编号。悬停或点击表格行可查看完整归属与 ASN。节点详情 Drawer 还展示节点状态、别名标签与运维操作（出口探测、延迟探测）。
 
 ## 接入点
 页面以分页的单列卡片按自然阅读顺序展示端口、运行状态、已启用能力和代理认证策略。

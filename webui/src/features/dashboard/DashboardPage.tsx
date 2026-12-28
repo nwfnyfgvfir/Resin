@@ -1,9 +1,10 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, Gauge, Layers, Server, Shield, Waves } from "lucide-react";
-import { useId, useMemo, useState } from "react";
+import { AlertTriangle, ChartNoAxesCombined, Gauge, Layers, Shield, Waves, type LucideIcon } from "lucide-react";
+import { type ReactNode, useId, useMemo, useState } from "react";
 import { Area, Bar, BarChart, CartesianGrid, ComposedChart, Line, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { Badge } from "../../components/ui/Badge";
 import { Card } from "../../components/ui/Card";
+import { LoadingSkeleton } from "../../components/ui/LoadingSkeleton";
 import { Select } from "../../components/ui/Select";
 import { useI18n } from "../../i18n";
 import { getCurrentLocale, isEnglishLocale } from "../../i18n/locale";
@@ -33,6 +34,8 @@ type ChartSeries = {
 };
 
 type TrendChartProps = {
+  title: string;
+  loading: boolean;
   labels: string[];
   series: ChartSeries[];
   formatYAxisLabel?: (value: number) => string;
@@ -43,8 +46,8 @@ type TrendSeries = ChartSeries & {
 };
 
 type TrendPoint = {
-  rawLabel: string;
-  displayLabel: string;
+
+
   sortKey: number;
   order: number;
   [key: string]: number | string;
@@ -120,11 +123,7 @@ function formatCount(value: number): string {
   return new Intl.NumberFormat(numberLocale()).format(Math.round(value));
 }
 
-function formatPercent(value: number): string {
-  return `${(value * 100).toFixed(1)}%`;
-}
-
-function formatBps(value: number): string {
+function rateParts(value: number): [string, string] {
   const units = ["bps", "Kbps", "Mbps", "Gbps", "Tbps"];
   let next = value;
   let unitIndex = 0;
@@ -132,18 +131,11 @@ function formatBps(value: number): string {
     next /= 1000;
     unitIndex += 1;
   }
-  return `${next.toFixed(next >= 100 ? 0 : 1)} ${units[unitIndex]}`;
+  return [next.toFixed(next >= 100 ? 0 : 1), units[unitIndex]];
 }
 
 function formatShortBps(value: number): string {
-  const units = ["bps", "Kbps", "Mbps", "Gbps", "Tbps"];
-  let next = value;
-  let unitIndex = 0;
-  while (next >= 1000 && unitIndex < units.length - 1) {
-    next /= 1000;
-    unitIndex += 1;
-  }
-  return `${next.toFixed(next >= 100 ? 0 : 1)}${units[unitIndex]}`;
+  return rateParts(value).join("");
 }
 
 function formatBytes(value: number): string {
@@ -249,8 +241,7 @@ function normalizeTrendData(labels: string[], series: TrendSeries[]): TrendPoint
   const points = Array.from({ length: pointCount }, (_, index) => {
     const rawLabel = labels[index] ?? "";
     const point: TrendPoint = {
-      rawLabel,
-      displayLabel: formatClock(rawLabel),
+
       sortKey: parseTrendTimestamp(rawLabel, index),
       order: index,
     };
@@ -434,7 +425,67 @@ function TrendTooltipContent({ active, payload, label, series, valueFormatter }:
   );
 }
 
-function TrendChart({ labels, series, formatYAxisLabel }: TrendChartProps) {
+function Sparkline({ values }: { values: number[] }) {
+  const gradientId = `spark-${useId()}`;
+  const points = values.slice(-48).filter(Number.isFinite);
+  if (points.length < 2) return null;
+
+  const min = Math.min(...points);
+  const range = Math.max(...points) - min;
+  const line = points.map((value, i) => {
+    const x = (i / (points.length - 1)) * 200;
+    const y = range ? 25 - ((value - min) / range) * 22 : 14;
+    return `${i ? "L" : "M"}${x.toFixed(1)} ${y.toFixed(1)}`;
+  }).join(" ");
+
+  return (
+    <svg className="kpi-sparkline" viewBox="0 0 200 30" preserveAspectRatio="none" aria-hidden="true">
+      <defs>
+        <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
+          <stop stopColor="currentColor" stopOpacity={0.22} />
+          <stop offset="1" stopColor="currentColor" stopOpacity={0} />
+        </linearGradient>
+      </defs>
+      <path d={`${line} L200 30 H0 Z`} fill={`url(#${gradientId})`} />
+      <path d={line} fill="none" stroke="currentColor" strokeWidth={1.6} strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
+    </svg>
+  );
+}
+
+type MetricProps = {
+  label: string;
+  icon: LucideIcon;
+  tone: "waves" | "gauge" | "shield" | "lease";
+  loading: boolean;
+  value?: string;
+  unit?: string;
+  detail: ReactNode;
+  badge?: ReactNode;
+  children: ReactNode;
+};
+
+function Metric({ label, icon: Icon, tone, loading, value, unit, detail, badge, children }: MetricProps) {
+  return (
+    <Card className={`dashboard-kpi-card ${tone}`}>
+      <div className="dashboard-kpi-heading">
+        <span className="dashboard-kpi-icon"><Icon size={17} /></span>
+        <h3>{label}</h3>
+      </div>
+      {loading ? <LoadingSkeleton label={label} rows={2} /> : (
+        <>
+          <div className="dashboard-kpi-readout">
+            <p className="dashboard-kpi-value">{value ?? "—"}{value && unit && <small>{unit}</small>}</p>
+            {badge}
+          </div>
+          <p className="dashboard-kpi-sub">{detail}</p>
+          <div className="dashboard-kpi-visual">{children}</div>
+        </>
+      )}
+    </Card>
+  );
+}
+
+function TrendChart({ title, loading, labels, series, formatYAxisLabel }: TrendChartProps) {
   const { t } = useI18n();
   const safeSeries = sanitizeSeries(series);
   const sampled = downsampleTrendInput(labels, safeSeries, MAX_TREND_POINTS);
@@ -445,8 +496,10 @@ function TrendChart({ labels, series, formatYAxisLabel }: TrendChartProps) {
   }));
   const data = normalizeTrendData(sampled.labels, trendSeries);
   const valueCount = data.length;
-  const firstLabel = data[0]?.displayLabel ?? "";
-  const lastLabel = data[valueCount - 1]?.displayLabel ?? "";
+  const tickCount = Math.min(valueCount, 5);
+  const ticks = Array.from({ length: tickCount }, (_, i) =>
+    data[Math.round(i * (valueCount - 1) / Math.max(tickCount - 1, 1))].sortKey,
+  );
   const gradientSeed = useId().replace(/:/g, "");
   const leadingSeries = trendSeries[0];
   const gradientId = `trend-gradient-${gradientSeed}`;
@@ -457,17 +510,39 @@ function TrendChart({ labels, series, formatYAxisLabel }: TrendChartProps) {
     left: 8,
   };
 
-  if (!valueCount || !trendSeries.length) {
+  const header = (
+    <div className="dashboard-panel-header">
+      <h3>{title}</h3>
+      {trendSeries.length > 1 && (
+        <div className="dashboard-legend">
+          {trendSeries.map((item) => (
+            <span key={item.key}>
+              <i style={{ background: item.color }} />
+              {item.name}
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+
+  if (loading || !valueCount || !trendSeries.length) {
     return (
-      <div className="empty-box dashboard-empty">
-        <AlertTriangle size={14} />
-        <p>{t("无可视化数据")}</p>
-      </div>
+      <>
+        {header}
+        {loading ? <LoadingSkeleton label={title} /> : (
+          <div className="empty-box dashboard-empty">
+            <ChartNoAxesCombined size={22} />
+            <p>{t("无可视化数据")}</p>
+          </div>
+        )}
+      </>
     );
   }
 
   return (
-    <div className="trend-chart">
+    <>
+      {header}
       <div className="trend-svg">
         <ResponsiveContainer width="100%" height="100%">
           <ComposedChart data={data} margin={chartMargin}>
@@ -480,19 +555,33 @@ function TrendChart({ labels, series, formatYAxisLabel }: TrendChartProps) {
               </defs>
             ) : null}
 
-            <CartesianGrid stroke="rgba(65, 87, 121, 0.16)" strokeDasharray="2 4" vertical={false} />
-            <XAxis dataKey="sortKey" type="number" scale="time" domain={["dataMin", "dataMax"]} hide />
+            <CartesianGrid stroke="var(--chart-grid)" strokeDasharray="2 4" vertical={false} />
+            <XAxis
+              dataKey="sortKey"
+              type="number"
+              scale="time"
+              domain={["dataMin", "dataMax"]}
+              ticks={ticks}
+              interval="preserveStartEnd"
+              minTickGap={12}
+              axisLine={false}
+              tickLine={false}
+              tickMargin={7}
+              height={26}
+              tick={{ fill: "var(--text-muted)", fontSize: 11 }}
+              tickFormatter={(value) => formatClock(new Date(Number(value)).toISOString()).slice(0, 5)}
+            />
             <YAxis
               width="auto"
               tickMargin={4}
               axisLine={false}
               tickLine={false}
-              tick={{ fill: "#657691", fontSize: 11, fontWeight: 600 }}
+              tick={{ fill: "var(--text-muted)", fontSize: 11, fontWeight: 600 }}
               tickFormatter={(value) => yLabelFormatter(Number(value))}
               domain={[0, "auto"]}
             />
             <Tooltip
-              cursor={{ stroke: "rgba(15, 94, 216, 0.34)", strokeWidth: 1 }}
+              cursor={{ stroke: "var(--primary-border)", strokeWidth: 1 }}
               wrapperStyle={{ outline: "none" }}
               content={<TrendTooltipContent series={trendSeries} valueFormatter={yLabelFormatter} />}
             />
@@ -505,8 +594,8 @@ function TrendChart({ labels, series, formatYAxisLabel }: TrendChartProps) {
                 stroke={leadingSeries.color}
                 fill={`url(#${gradientId})`}
                 strokeWidth={1.8}
-                dot={false}
-                activeDot={{ r: 3, stroke: "#ffffff", strokeWidth: 1, fill: leadingSeries.color }}
+                dot={valueCount === 1 ? { r: 3 } : false}
+                activeDot={{ r: 3, stroke: "var(--surface)", strokeWidth: 1, fill: leadingSeries.color }}
                 isAnimationActive={false}
                 connectNulls
               />
@@ -520,8 +609,8 @@ function TrendChart({ labels, series, formatYAxisLabel }: TrendChartProps) {
                 name={item.name}
                 stroke={item.color}
                 strokeWidth={1.8}
-                dot={false}
-                activeDot={{ r: 3, stroke: "#ffffff", strokeWidth: 1, fill: item.color }}
+                dot={valueCount === 1 ? { r: 3 } : false}
+                activeDot={{ r: 3, stroke: "var(--surface)", strokeWidth: 1, fill: item.color }}
                 isAnimationActive={false}
                 connectNulls
               />
@@ -529,12 +618,7 @@ function TrendChart({ labels, series, formatYAxisLabel }: TrendChartProps) {
           </ComposedChart>
         </ResponsiveContainer>
       </div>
-
-      <div className="trend-footer">
-        <span>{firstLabel}</span>
-        <span>{lastLabel}</span>
-      </div>
-    </div>
+    </>
   );
 }
 
@@ -586,7 +670,7 @@ function Histogram({ buckets }: { buckets: LatencyBucket[] }) {
   if (!buckets.length) {
     return (
       <div className="empty-box dashboard-empty">
-        <AlertTriangle size={14} />
+        <ChartNoAxesCombined size={22} />
         <p>{t("无分布数据")}</p>
       </div>
     );
@@ -631,12 +715,12 @@ function Histogram({ buckets }: { buckets: LatencyBucket[] }) {
         <BarChart data={data} margin={chartMargin}>
           <defs>
             <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="#2388ff" stopOpacity={0.94} />
-              <stop offset="100%" stopColor="#0f5ed8" stopOpacity={0.88} />
+              <stop offset="0%" stopColor="var(--chart-blue)" stopOpacity={0.94} />
+              <stop offset="100%" stopColor="var(--action)" stopOpacity={0.88} />
             </linearGradient>
           </defs>
 
-          <CartesianGrid stroke="rgba(65, 87, 121, 0.16)" strokeDasharray="2 4" vertical={false} />
+          <CartesianGrid stroke="var(--chart-grid)" strokeDasharray="2 4" vertical={false} />
           <XAxis
             dataKey="label"
             interval="preserveStartEnd"
@@ -644,7 +728,7 @@ function Histogram({ buckets }: { buckets: LatencyBucket[] }) {
             tickMargin={4}
             axisLine={false}
             tickLine={false}
-            tick={{ fill: "#607191", fontSize: 11, fontWeight: 600 }}
+            tick={{ fill: "var(--text-muted)", fontSize: 11, fontWeight: 600 }}
             tickFormatter={(value) => formatLatencyAxisTick(Number(value))}
           />
           <YAxis
@@ -653,11 +737,11 @@ function Histogram({ buckets }: { buckets: LatencyBucket[] }) {
             tickMargin={4}
             axisLine={false}
             tickLine={false}
-            tick={{ fill: "#607191", fontSize: 11, fontWeight: 600 }}
+            tick={{ fill: "var(--text-muted)", fontSize: 11, fontWeight: 600 }}
             tickFormatter={(value) => formatShortNumber(Number(value))}
           />
           <Tooltip
-            cursor={{ fill: "rgba(15, 94, 216, 0.08)" }}
+            cursor={{ fill: "var(--primary-soft)" }}
             wrapperStyle={{ outline: "none" }}
             content={<HistogramTooltipContent />}
           />
@@ -666,7 +750,7 @@ function Histogram({ buckets }: { buckets: LatencyBucket[] }) {
             fill={`url(#${gradientId})`}
             radius={[5, 5, 0, 0]}
             maxBarSize={28}
-            activeBar={{ fill: "#0d63dd", stroke: "#f2f7ff", strokeWidth: 1.2 }}
+            activeBar={{ fill: "var(--primary-strong)", stroke: "var(--surface)", strokeWidth: 1.2 }}
             isAnimationActive={false}
           />
         </BarChart>
@@ -767,48 +851,12 @@ export function DashboardPage() {
     placeholderData: (prev) => prev,
   });
 
-  const globalData = useMemo<DashboardGlobalData | undefined>(() => {
-    if (!globalRealtimeQuery.data && !globalHistoryQuery.data && !globalSnapshotQuery.data) {
-      return undefined;
-    }
-    return {
-      realtime_throughput: globalRealtimeQuery.data?.realtime_throughput ?? { step_seconds: 0, items: [] },
-      realtime_connections: globalRealtimeQuery.data?.realtime_connections ?? { step_seconds: 0, items: [] },
-      realtime_leases: globalRealtimeQuery.data?.realtime_leases ?? { platform_id: "", step_seconds: 0, items: [] },
-      history_traffic: globalHistoryQuery.data?.history_traffic ?? { bucket_seconds: 0, items: [] },
-      history_requests: globalHistoryQuery.data?.history_requests ?? { bucket_seconds: 0, items: [] },
-      history_access_latency: globalHistoryQuery.data?.history_access_latency ?? {
-        bucket_seconds: 0,
-        bin_width_ms: 0,
-        overflow_ms: 0,
-        items: [],
-      },
-      history_probes: globalHistoryQuery.data?.history_probes ?? { bucket_seconds: 0, items: [] },
-      history_node_pool: globalHistoryQuery.data?.history_node_pool ?? { bucket_seconds: 0, items: [] },
-      snapshot_node_pool: globalSnapshotQuery.data?.snapshot_node_pool ?? {
-        generated_at: "",
-        total_nodes: 0,
-        healthy_nodes: 0,
-        egress_ip_count: 0,
-        healthy_egress_ip_count: 0,
-      },
-      snapshot_latency_global: globalSnapshotQuery.data?.snapshot_latency_global ?? {
-        generated_at: "",
-        scope: "global",
-        bin_width_ms: 0,
-        overflow_ms: 0,
-        sample_count: 0,
-        buckets: [],
-        overflow_count: 0,
-      },
-    };
-  }, [globalRealtimeQuery.data, globalHistoryQuery.data, globalSnapshotQuery.data]);
-
   const globalError = globalRealtimeQuery.error ?? globalHistoryQuery.error ?? globalSnapshotQuery.error;
-  const isInitialLoading =
-    !globalData && (globalRealtimeQuery.isLoading || globalHistoryQuery.isLoading || globalSnapshotQuery.isLoading);
+  const realtimeLoading = globalRealtimeQuery.isLoading;
+  const historyLoading = globalHistoryQuery.isLoading;
+  const updatedAt = globalRealtimeQuery.dataUpdatedAt;
 
-  const realtimeThroughputItems = globalData?.realtime_throughput.items;
+  const realtimeThroughputItems = globalRealtimeQuery.data?.realtime_throughput.items;
   const throughputItems = useMemo(
     () => sortTimeSeriesByTimestamp(realtimeThroughputItems ?? [], (item) => item.ts),
     [realtimeThroughputItems],
@@ -817,7 +865,7 @@ export function DashboardPage() {
   const throughputEgress = throughputItems.map((item) => item.egress_bps);
   const throughputLabels = throughputItems.map((item) => item.ts);
 
-  const realtimeConnectionItems = globalData?.realtime_connections.items;
+  const realtimeConnectionItems = globalRealtimeQuery.data?.realtime_connections.items;
   const connectionItems = useMemo(
     () => sortTimeSeriesByTimestamp(realtimeConnectionItems ?? [], (item) => item.ts),
     [realtimeConnectionItems],
@@ -826,14 +874,14 @@ export function DashboardPage() {
   const connectionsOutbound = connectionItems.map((item) => item.outbound_connections);
   const connectionsLabels = connectionItems.map((item) => item.ts);
 
-  const realtimeLeaseItems = globalData?.realtime_leases.items;
+  const realtimeLeaseItems = globalRealtimeQuery.data?.realtime_leases.items;
   const leaseRealtimeItems = useMemo(
     () => sortTimeSeriesByTimestamp(realtimeLeaseItems ?? [], (item) => item.ts),
     [realtimeLeaseItems],
   );
   const leasesValues = leaseRealtimeItems.map((item) => item.active_leases);
 
-  const historyTrafficItems = globalData?.history_traffic.items;
+  const historyTrafficItems = globalHistoryQuery.data?.history_traffic.items;
   const trafficItems = useMemo(
     () => sortTimeSeriesByTimestamp(historyTrafficItems ?? [], (item) => item.bucket_start),
     [historyTrafficItems],
@@ -842,7 +890,7 @@ export function DashboardPage() {
   const trafficEgress = trafficItems.map((item) => item.egress_bytes);
   const trafficLabels = trafficItems.map((item) => item.bucket_start);
 
-  const historyRequestItems = globalData?.history_requests.items;
+  const historyRequestItems = globalHistoryQuery.data?.history_requests.items;
   const requestItems = useMemo(
     () => sortTimeSeriesByTimestamp(historyRequestItems ?? [], (item) => item.bucket_start),
     [historyRequestItems],
@@ -851,7 +899,7 @@ export function DashboardPage() {
   const requestSuccesses = requestItems.map((item) => item.success_requests);
   const requestLabels = requestItems.map((item) => item.bucket_start);
 
-  const historyNodePoolItems = globalData?.history_node_pool.items;
+  const historyNodePoolItems = globalHistoryQuery.data?.history_node_pool.items;
   const nodePoolItems = useMemo(
     () => sortTimeSeriesByTimestamp(historyNodePoolItems ?? [], (item) => item.bucket_start),
     [historyNodePoolItems],
@@ -860,7 +908,7 @@ export function DashboardPage() {
   const nodeHealthy = nodePoolItems.map((item) => item.healthy_nodes);
   const nodeLabels = nodePoolItems.map((item) => item.bucket_start);
 
-  const historyProbeItems = globalData?.history_probes.items;
+  const historyProbeItems = globalHistoryQuery.data?.history_probes.items;
   const probeItems = useMemo(
     () => sortTimeSeriesByTimestamp(historyProbeItems ?? [], (item) => item.bucket_start),
     [historyProbeItems],
@@ -877,23 +925,27 @@ export function DashboardPage() {
   const totalRequests = sum(requestTotals);
   const successRequests = requestItems.reduce((acc, item) => acc + item.success_requests, 0);
 
-  const snapshotNodePool = globalData?.snapshot_node_pool;
+  const [throughput, throughputUnit] = rateParts(latestIngress + latestEgress);
+  const snapshotNodePool = globalSnapshotQuery.data?.snapshot_node_pool;
   const uniqueHealthyEgressIPs = snapshotNodePool?.healthy_egress_ip_count ?? 0;
   const nodeHealthRate = snapshotNodePool ? successRate(snapshotNodePool.total_nodes, snapshotNodePool.healthy_nodes) : 0;
 
-  const activeLatencyHistogram = globalData?.snapshot_latency_global.buckets ?? [];
+  const activeLatencyHistogram = globalSnapshotQuery.data?.snapshot_latency_global.buckets ?? [];
 
   return (
     <section className="dashboard-page">
       <header className="module-header">
         <div>
           <h2>{t("总览看板")}</h2>
-          <p className="module-description">{t("快速发现流量与节点异常，掌握整体运行状态。")}</p>
         </div>
         <div className="dashboard-header-controls">
+          {updatedAt > 0 && !globalRealtimeQuery.isError && (
+            <time className="dashboard-updated" dateTime={new Date(updatedAt).toISOString()}>
+              {t("更新于 {{time}}", { time: formatClock(new Date(updatedAt).toISOString()) })}
+            </time>
+          )}
           <label className="dashboard-control">
-            <span>{t("时间范围")}</span>
-            <Select value={rangeKey} onChange={(event) => setRangeKey(event.target.value as RangeKey)}>
+            <Select aria-label={t("时间范围")} value={rangeKey} onChange={(event) => setRangeKey(event.target.value as RangeKey)}>
               {RANGE_OPTIONS.map((item) => (
                 <option key={item.key} value={item.key}>
                   {t(item.label)}
@@ -912,243 +964,208 @@ export function DashboardPage() {
       ) : null}
 
       <div className="dashboard-kpi-grid">
-        <Card className="dashboard-kpi-card">
-          <div className="dashboard-kpi-icon waves">
-            <Waves size={18} />
-          </div>
-          <div>
-            <p className="dashboard-kpi-label">{t("实时吞吐")}</p>
-            <p className="dashboard-kpi-value">{formatBps(latestIngress + latestEgress)}</p>
-            <p className="dashboard-kpi-sub">
-              {t("下载")} {formatBps(latestIngress)} · {t("上传")} {formatBps(latestEgress)}
-            </p>
-          </div>
-        </Card>
-
-        <Card className="dashboard-kpi-card">
-          <div className="dashboard-kpi-icon gauge">
-            <Gauge size={18} />
-          </div>
-          <div>
-            <p className="dashboard-kpi-label">{t("实时连接数")}</p>
-            <p className="dashboard-kpi-value">{formatCount(latestConnections)}</p>
-            <p className="dashboard-kpi-sub">
-              {t("入站")} {formatCount(latestValue(connectionsInbound))} · {t("出站")} {formatCount(latestValue(connectionsOutbound))}
-            </p>
-          </div>
-        </Card>
-
-        <Card className="dashboard-kpi-card dashboard-kpi-card-with-badge">
-          <div className="dashboard-kpi-icon shield">
-            <Shield size={18} />
-          </div>
-          <div>
-            <p className="dashboard-kpi-label">{t("节点健康率")}</p>
-            <p className="dashboard-kpi-value">{formatPercent(nodeHealthRate)}</p>
-            <p className="dashboard-kpi-sub">
-              {t("健康")} {formatCount(snapshotNodePool?.healthy_nodes ?? 0)} / {t("总计")} {formatCount(snapshotNodePool?.total_nodes ?? 0)}
-            </p>
-          </div>
-          <Badge className="dashboard-kpi-badge" variant={nodeHealthRate >= 0.75 ? "success" : "warning"}>
-            {formatCount(uniqueHealthyEgressIPs)} IP
-          </Badge>
-        </Card>
-
-        <Card className="dashboard-kpi-card">
-          <div className="dashboard-kpi-icon lease">
-            <Layers size={18} />
-          </div>
-          <div>
-            <p className="dashboard-kpi-label">{t("活跃租约数")}</p>
-            <p className="dashboard-kpi-value">{formatCount(latestLeases)}</p>
-            <p className="dashboard-kpi-sub">{t("来自所有平台租约总和")}</p>
-          </div>
-        </Card>
+        <Metric
+          label={t("实时吞吐")} icon={Waves} tone="waves" loading={realtimeLoading}
+          value={throughputItems.length ? throughput : undefined} unit={throughputUnit}
+          detail={throughputItems.length ? (
+            <>
+              <span>{t("下载")} {rateParts(latestIngress).join(" ")}</span>
+              <span>{t("上传")} {rateParts(latestEgress).join(" ")}</span>
+            </>
+          ) : t("无可视化数据")}
+        >
+          <Sparkline values={throughputItems.map((item) => item.ingress_bps + item.egress_bps)} />
+        </Metric>
+        <Metric
+          label={t("实时连接数")} icon={Gauge} tone="gauge" loading={realtimeLoading}
+          value={connectionItems.length ? formatCount(latestConnections) : undefined}
+          detail={connectionItems.length ? (
+            <>
+              <span>{t("入站")} {formatCount(latestValue(connectionsInbound))}</span>
+              <span>{t("出站")} {formatCount(latestValue(connectionsOutbound))}</span>
+            </>
+          ) : t("无可视化数据")}
+        >
+          <Sparkline values={connectionItems.map((item) => item.inbound_connections + item.outbound_connections)} />
+        </Metric>
+        <Metric
+          label={t("节点健康率")} icon={Shield} tone="shield" loading={globalSnapshotQuery.isLoading}
+          value={snapshotNodePool?.total_nodes ? (nodeHealthRate * 100).toFixed(1) : undefined} unit="%"
+          detail={snapshotNodePool ? (
+            <>
+              <span>{t("健康")} {formatCount(snapshotNodePool.healthy_nodes)}</span>
+              <span>{t("总计")} {formatCount(snapshotNodePool.total_nodes)}</span>
+            </>
+          ) : t("无可视化数据")}
+          badge={snapshotNodePool && (
+            <Badge className="dashboard-kpi-badge" variant={nodeHealthRate >= 0.75 ? "success" : "warning"}>
+              {formatCount(uniqueHealthyEgressIPs)} IP
+            </Badge>
+          )}
+        >
+          {!!snapshotNodePool?.total_nodes && (
+            <div className="health-track" aria-hidden="true">
+              <span style={{ width: `${nodeHealthRate * 100}%`, background: nodeHealthRate >= 0.75 ? "var(--success)" : "var(--chart-orange)" }} />
+            </div>
+          )}
+        </Metric>
+        <Metric
+          label={t("活跃租约数")} icon={Layers} tone="lease" loading={realtimeLoading}
+          value={leasesValues.length ? formatCount(latestLeases) : undefined}
+          detail={leasesValues.length ? t("所有平台合计") : t("无可视化数据")}
+        >
+          <Sparkline values={leasesValues} />
+        </Metric>
       </div>
 
       <div className="dashboard-main-grid">
         <Card className="dashboard-panel span-2">
-          <div className="dashboard-panel-header">
-            <h3>{t("吞吐趋势")}</h3>
-            <p>{t("实时下载 / 上传速率（bps）")}</p>
-          </div>
           <TrendChart
+            title={t("吞吐趋势")}
+            loading={realtimeLoading}
             labels={throughputLabels}
             formatYAxisLabel={formatShortBps}
             series={[
               {
                 name: t("下载速率"),
                 values: throughputIngress,
-                color: "#1076ff",
-                fillColor: "rgba(16, 118, 255, 0.14)",
+                color: "var(--chart-blue)",
+                fillColor: "var(--chart-fill)",
               },
               {
                 name: t("上传速率"),
                 values: throughputEgress,
-                color: "#00a17f",
+                color: "var(--chart-teal)",
               },
             ]}
           />
-          <div className="dashboard-legend">
-            <span>
-              <i style={{ background: "#1076ff" }} />
-              {t("下载速率")}
-            </span>
-            <span>
-              <i style={{ background: "#00a17f" }} />
-              {t("上传速率")}
-            </span>
-          </div>
         </Card>
 
         <Card className="dashboard-panel">
-          <div className="dashboard-panel-header">
-            <h3>{t("连接峰值")}</h3>
-            <p>{t("实时入站 / 出站连接")}</p>
-          </div>
           <TrendChart
+            title={t("连接趋势")}
+            loading={realtimeLoading}
             labels={connectionsLabels}
             formatYAxisLabel={formatShortNumber}
             series={[
               {
                 name: t("入站连接"),
                 values: connectionsInbound,
-                color: "#2467e4",
-                fillColor: "rgba(36, 103, 228, 0.12)",
+                color: "var(--chart-blue)",
+                fillColor: "var(--chart-fill)",
               },
               {
                 name: t("出站连接"),
                 values: connectionsOutbound,
-                color: "#f18f01",
+                color: "var(--chart-orange)",
               },
             ]}
           />
-          <div className="dashboard-legend">
-            <span>
-              <i style={{ background: "#2467e4" }} />
-              {t("入站连接")}
-            </span>
-            <span>
-              <i style={{ background: "#f18f01" }} />
-              {t("出站连接")}
-            </span>
-          </div>
         </Card>
 
         <Card className="dashboard-panel span-2">
           <div className="dashboard-panel-header">
             <h3>{t("节点延迟分布")}</h3>
-            <p>{t("延迟直方图")}</p>
           </div>
 
-          <Histogram buckets={activeLatencyHistogram} />
+          {globalSnapshotQuery.isLoading
+            ? <LoadingSkeleton label={t("节点延迟分布")} />
+            : <Histogram buckets={activeLatencyHistogram} />}
         </Card>
 
         <Card className="dashboard-panel">
-          <div className="dashboard-panel-header">
-            <h3>{t("节点池趋势")}</h3>
-            <p>{t("节点总数 / 健康节点数")}</p>
-          </div>
           <TrendChart
+            title={t("节点池趋势")}
+            loading={historyLoading}
             labels={nodeLabels}
             formatYAxisLabel={formatShortNumber}
             series={[
               {
                 name: t("节点总数"),
                 values: nodeTotal,
-                color: "#2d63d8",
-                fillColor: "rgba(45, 99, 216, 0.11)",
+                color: "var(--chart-blue)",
+                fillColor: "var(--chart-fill)",
               },
               {
                 name: t("健康节点数"),
                 values: nodeHealthy,
-                color: "#0c9f68",
+                color: "var(--chart-teal)",
               },
             ]}
           />
         </Card>
 
         <Card className="dashboard-panel">
-          <div className="dashboard-panel-header">
-            <h3>{t("请求统计")}</h3>
-            <p>{t("总请求数 / 成功请求数")}</p>
-          </div>
           <TrendChart
+            title={t("请求统计")}
+            loading={historyLoading}
             labels={requestLabels}
             formatYAxisLabel={formatShortNumber}
             series={[
               {
                 name: t("总请求数"),
                 values: requestTotals,
-                color: "#2467e4",
+                color: "var(--chart-blue)",
               },
               {
                 name: t("成功请求数"),
                 values: requestSuccesses,
-                color: "#0f9d8b",
+                color: "var(--chart-teal)",
               },
             ]}
           />
-          <div className="dashboard-summary-inline">
-            <span>{t("总请求")} {formatCount(totalRequests)}</span>
-            <span>{t("成功请求")} {formatCount(successRequests)}</span>
-          </div>
+          {requestItems.length > 0 && (
+            <div className="dashboard-summary-inline">
+              <span>{t("总请求")} {formatCount(totalRequests)}</span>
+              <span>{t("成功请求")} {formatCount(successRequests)}</span>
+            </div>
+          )}
         </Card>
 
         <Card className="dashboard-panel">
-          <div className="dashboard-panel-header">
-            <h3>{t("流量累计")}</h3>
-            <p>{t("窗口内下载 / 上传流量（字节）")}</p>
-          </div>
           <TrendChart
+            title={t("流量累计")}
+            loading={historyLoading}
             labels={trafficLabels}
             formatYAxisLabel={formatShortBytes}
             series={[
               {
                 name: t("下载流量"),
                 values: trafficIngress,
-                color: "#2068f6",
-                fillColor: "rgba(32, 104, 246, 0.12)",
+                color: "var(--chart-blue)",
+                fillColor: "var(--chart-fill)",
               },
               {
                 name: t("上传流量"),
                 values: trafficEgress,
-                color: "#0f9d8b",
+                color: "var(--chart-teal)",
               },
             ]}
           />
-          <div className="dashboard-summary-inline">
-            <span>{t("总流量")} {formatBytes(totalTrafficBytes)}</span>
-          </div>
+          {trafficItems.length > 0 && (
+            <div className="dashboard-summary-inline">
+              <span>{t("总流量")} {formatBytes(totalTrafficBytes)}</span>
+            </div>
+          )}
         </Card>
 
         <Card className="dashboard-panel">
-          <div className="dashboard-panel-header">
-            <h3>{t("探测任务量")}</h3>
-            <p>{t("历史探测总次数")}</p>
-          </div>
           <TrendChart
+            title={t("探测任务量")}
+            loading={historyLoading}
             labels={probeLabels}
             formatYAxisLabel={formatShortNumber}
             series={[
               {
                 name: t("探测次数"),
                 values: probeCounts,
-                color: "#e26a2c",
-                fillColor: "rgba(226, 106, 44, 0.16)",
+                color: "var(--chart-orange)",
+                fillColor: "var(--chart-orange-fill)",
               },
             ]}
           />
         </Card>
-
       </div>
-
-      {isInitialLoading ? (
-        <div className="callout callout-warning">
-          <Server size={14} />
-          <span>{t("总览看板数据加载中...")}</span>
-        </div>
-      ) : null}
     </section>
   );
 }

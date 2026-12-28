@@ -38,7 +38,17 @@ func HandleGeoIPLookup(cp *service.ControlPlaneService) http.HandlerFunc {
 // HandleGeoIPUpdate returns a handler for POST /api/v1/geoip/actions/update-now.
 func HandleGeoIPUpdate(cp *service.ControlPlaneService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if err := cp.UpdateGeoIPNow(); err != nil {
+		var err error
+		switch r.URL.Query().Get("target") {
+		case "":
+			err = cp.UpdateGeoIPNow()
+		case "as_category":
+			err = cp.UpdateASCategoriesNow()
+		default:
+			writeInvalidArgument(w, "target must be as_category or omitted")
+			return
+		}
+		if err != nil {
 			writeServiceError(w, err)
 			return
 		}

@@ -100,6 +100,7 @@ type ServiceConfig struct {
 	UpdateSchedule string             // cron expression, default "0 7 * * *"
 	OpenDB         OpenFunc           // function to open the database
 	Downloader     netutil.Downloader // shared downloader for fetching releases
+	EnableASN      bool               // load AS ownership data for node summaries
 }
 
 // ReleaseAPIURL is the GitHub API endpoint for the latest MetaCubeX rules release.
@@ -107,8 +108,13 @@ const ReleaseAPIURL = "https://api.github.com/repos/MetaCubeX/meta-rules-dat/rel
 
 // Service provides GeoIP lookup with hot-reloading via RWMutex.
 type Service struct {
-	mu     sync.RWMutex
-	reader GeoReader // nil until first load
+	mu                sync.RWMutex
+	reader            GeoReader // nil until first load
+	asnDB             *maxminddb.Reader
+	enableASN         bool
+	categories        categoryDatabase
+	categoryCheckedAt time.Time
+	categoryFailed    bool
 
 	cacheDir    string
 	dbFilename  string
@@ -147,6 +153,7 @@ func NewService(cfg ServiceConfig) *Service {
 		cacheDir:   cfg.CacheDir,
 		dbFilename: cfg.DBFilename,
 		openDB:     cfg.OpenDB,
+		enableASN:  cfg.EnableASN,
 		downloader: cfg.Downloader,
 		cron:       c,
 		lifeCtx:    lifeCtx,
@@ -154,6 +161,15 @@ func NewService(cfg ServiceConfig) *Service {
 	}
 
 	// Schedule periodic updates.
+	if s.enableASN {
+		s.categories = categoryDatabase{BlobID: embeddedBlobID, Table: embeddedTable}
+		// Check the small file metadata independently of the full MMDB schedule.
+		_, _ = c.AddFunc("@every 1h", func() {
+			if err := s.UpdateCategoriesNow(); err != nil {
+				log.Printf("[geoip] scheduled category check failed: %v", err)
+			}
+		})
+	}
 	entryID, err := c.AddFunc(cfg.UpdateSchedule, func() {
 		if err := s.UpdateNow(); err != nil {
 			log.Printf("[geoip] scheduled update failed: %v", err)
@@ -168,37 +184,32 @@ func NewService(cfg ServiceConfig) *Service {
 	return s
 }
 
-// Start loads the initial database (if present), checks for staleness
-// against the cron schedule, and starts the cron scheduler.
+// Start loads cached databases and refreshes only those missing or stale.
 func (s *Service) Start() error {
 	dbPath := filepath.Join(s.cacheDir, s.dbFilename)
 	info, err := os.Stat(dbPath)
-	if err == nil {
-		// Load existing database.
+	refreshCountry := true
+	switch {
+	case err == nil:
 		if err := s.reloadReader(dbPath); err != nil {
 			log.Printf("[geoip] failed to load initial db: %v", err)
+		} else {
+			refreshCountry = s.isStale(info.ModTime())
 		}
+	case !os.IsNotExist(err):
+		return fmt.Errorf("geoip: stat db %s: %w", dbPath, err)
+	}
 
-		// Check staleness: if mtime is older than the scheduled interval,
-		// trigger an immediate background update.
-		if s.isStale(info.ModTime()) {
-			log.Println("[geoip] database is stale, triggering background update")
-			go func() {
-				if err := s.UpdateNow(); err != nil {
-					log.Printf("[geoip] startup update failed: %v", err)
-				}
-			}()
-		}
-	} else if os.IsNotExist(err) {
-		// No local database at all — download immediately in background.
-		log.Println("[geoip] no local database found, triggering background download")
+	refreshASN := s.enableASN && s.loadCachedASN()
+	if s.enableASN {
+		s.loadCachedCategories()
+	}
+	if refreshCountry || s.enableASN {
 		go func() {
-			if err := s.UpdateNow(); err != nil {
-				log.Printf("[geoip] initial download failed: %v", err)
+			if err := s.update(refreshCountry, refreshASN); err != nil {
+				log.Printf("[geoip] startup update failed: %v", err)
 			}
 		}()
-	} else {
-		return fmt.Errorf("geoip: stat db %s: %w", dbPath, err)
 	}
 	s.cron.Start()
 	return nil
@@ -245,10 +256,15 @@ func (s *Service) Stop() {
 
 	s.mu.Lock()
 	r := s.reader
+	asn := s.asnDB
+	s.asnDB = nil
 	s.reader = nil
 	s.mu.Unlock()
 	if r != nil {
 		r.Close()
+	}
+	if asn != nil {
+		asn.Close()
 	}
 }
 
@@ -276,10 +292,21 @@ type releaseInfo struct {
 	Assets  []releaseAsset `json:"assets"`
 }
 
-// UpdateNow downloads the latest GeoIP database from GitHub, verifies SHA256,
-// atomically replaces the local file, and hot-reloads the reader.
+// UpdateNow refreshes the databases and checks the IPverse revision.
 // Serialized via updateMu to prevent concurrent temp file races.
 func (s *Service) UpdateNow() error {
+	return s.update(true, s.enableASN)
+}
+
+// UpdateCategoriesNow checks IPverse without fetching the MMDB release.
+func (s *Service) UpdateCategoriesNow() error {
+	if !s.enableASN {
+		return fmt.Errorf("geoip: ASN lookups disabled")
+	}
+	return s.update(false, false)
+}
+
+func (s *Service) update(country, asn bool) error {
 	s.updateMu.Lock()
 	defer s.updateMu.Unlock()
 
@@ -300,7 +327,31 @@ func (s *Service) UpdateNow() error {
 		return err
 	}
 
-	// 1. Fetch latest release metadata.
+	// An unavailable MMDB release must not block updating AS categories or
+	// vice versa. Report category failures separately in the resource status.
+	var dbErr error
+	if country || asn {
+		dbErr = s.updateDatabases(ctx, country, asn)
+	}
+	if s.enableASN && ctx.Err() == nil {
+		err := s.updateCategories(ctx)
+		s.mu.Lock()
+		s.categoryFailed = err != nil
+		if err == nil {
+			s.categoryCheckedAt = time.Now()
+		}
+		s.mu.Unlock()
+		if err != nil {
+			if !country && !asn {
+				return err
+			}
+			log.Printf("[geoip] AS category check failed: %v", err)
+		}
+	}
+	return dbErr
+}
+
+func (s *Service) updateDatabases(ctx context.Context, country, asn bool) error {
 	releaseBody, err := s.downloader.Download(ctx, ReleaseAPIURL)
 	if err != nil {
 		return fmt.Errorf("geoip: fetch release info: %w", err)
@@ -311,10 +362,25 @@ func (s *Service) UpdateNow() error {
 		return fmt.Errorf("geoip: parse release info: %w", err)
 	}
 
-	// 2. Find the .db asset URL and its SHA256 digest.
+	// Use one release for both assets. An unavailable ASN database must not
+	// interrupt country resolution, routing, or the last good ASN reader.
+	var countryErr error
+	if country {
+		countryErr = s.updateAsset(ctx, release, s.dbFilename)
+	}
+	if asn && ctx.Err() == nil {
+		if err := s.updateAsset(ctx, release, asnFilename); err != nil {
+			log.Printf("[geoip] ASN update failed: %v", err)
+		}
+	}
+	return countryErr
+}
+
+func (s *Service) updateAsset(ctx context.Context, release releaseInfo, filename string) error {
+	// Find the asset URL and its SHA256 digest.
 	dbURL, digest := "", ""
 	for _, a := range release.Assets {
-		if a.Name == s.dbFilename {
+		if a.Name == filename {
 			dbURL = a.BrowserDownloadURL
 			if a.Digest != nil {
 				digest = *a.Digest
@@ -322,20 +388,20 @@ func (s *Service) UpdateNow() error {
 		}
 	}
 	if dbURL == "" {
-		return fmt.Errorf("geoip: asset %q not found in release %s", s.dbFilename, release.TagName)
+		return fmt.Errorf("geoip: asset %q not found in release %s", filename, release.TagName)
 	}
 	expectedHash := parseSHA256Digest(digest)
 	if expectedHash == "" {
-		return fmt.Errorf("geoip: asset %q missing valid sha256 digest in release %s", s.dbFilename, release.TagName)
+		return fmt.Errorf("geoip: asset %q missing valid sha256 digest in release %s", filename, release.TagName)
 	}
 
-	// 3. Download .db to unique temp file.
+	// Download to a unique temporary file.
 	dbData, err := s.downloader.Download(ctx, dbURL)
 	if err != nil {
 		return fmt.Errorf("geoip: download db: %w", err)
 	}
 
-	tmpFile, err := os.CreateTemp(s.cacheDir, s.dbFilename+".tmp.*")
+	tmpFile, err := os.CreateTemp(s.cacheDir, filename+".tmp.*")
 	if err != nil {
 		return fmt.Errorf("geoip: create temp: %w", err)
 	}
@@ -351,21 +417,40 @@ func (s *Service) UpdateNow() error {
 		os.Remove(tmpPath) // no-op if already renamed
 	}()
 
-	// 4. Verify SHA256 — mandatory.
+	// Verify SHA256 before parsing or installing any data.
 	if err := VerifySHA256(tmpPath, expectedHash); err != nil {
 		return err
 	}
 
-	// 5. Atomic rename.
+	var asn *maxminddb.Reader
+	if s.enableASN && filename == asnFilename {
+		asn, err = openASN(dbData)
+		if err != nil {
+			return err
+		}
+	}
+
+	// Atomic rename.
 	if err := ctx.Err(); err != nil {
+		if asn != nil {
+			asn.Close()
+		}
 		return err
 	}
-	dbPath := filepath.Join(s.cacheDir, s.dbFilename)
+	dbPath := filepath.Join(s.cacheDir, filename)
 	if err := os.Rename(tmpPath, dbPath); err != nil {
+		if asn != nil {
+			asn.Close()
+		}
 		return fmt.Errorf("geoip: atomic replace: %w", err)
 	}
 
-	// 6. Hot-reload reader.
+	if asn != nil {
+		s.replaceASN(asn)
+		return nil
+	}
+
+	// Hot-reload the country reader.
 	if err := ctx.Err(); err != nil {
 		return err
 	}

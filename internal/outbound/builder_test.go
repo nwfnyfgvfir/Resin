@@ -563,6 +563,15 @@ func TestSingboxBuilder_ParseDomainServerProtocols(t *testing.T) {
 	}
 	defer b.Close()
 
+	// WireGuard resolves its endpoint during startup. Keep this builder test
+	// independent of whether the host resolver has a localhost record.
+	reply := successDNSResponse("localhost.")
+	reply.Answer[0].(*mDNS.A).A = net.IPv4(127, 0, 0, 1)
+	transport := b.dnsTransportManager.Default().(*secureDNSFailoverTransport)
+	transport.manager = &stubDNSTransportManager{transports: map[string]adapter.DNSTransport{
+		localDNSTransportTag: newStaticDNSTransport(localDNSTransportTag, reply),
+	}}
+
 	cases := []struct {
 		name               string
 		raw                json.RawMessage

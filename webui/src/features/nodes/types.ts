@@ -14,6 +14,9 @@ export type NodeSummary = {
   circuit_open_since?: string;
   failure_count: number;
   egress_ip?: string;
+  asn?: number;
+  as_organization?: string;
+  as_category?: "isp" | "hosting" | "other";
   reference_latency_ms?: number;
   region?: string;
   last_egress_update?: string;
@@ -36,6 +39,7 @@ export type NodeSortBy = "tag" | "created_at" | "failure_count" | "region";
 export type SortOrder = "asc" | "desc";
 
 export type NodeListFilters = {
+  as_category?: "isp" | "hosting";
   platform_id?: string;
   subscription_id?: string;
   tag_keyword?: string;

@@ -1,9 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createColumnHelper } from "@tanstack/react-table";
-import { AlertTriangle, Bug, Pencil, Plus, RefreshCw, Search, Sparkles, Trash2, Wand2, X } from "lucide-react";
+import { AlertTriangle, Bug, Pencil, Plus, RefreshCw, Search, Regex, Trash2, Wand2, X } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
+import { EmptyState } from "../../components/ui/EmptyState";
+import { LoadingSkeleton } from "../../components/ui/LoadingSkeleton";
 import { Card } from "../../components/ui/Card";
 import { DataTable } from "../../components/ui/DataTable";
 import { Input } from "../../components/ui/Input";
@@ -304,7 +306,7 @@ export function RulesPage() {
                 style={{ padding: "6px 10px", borderRadius: 8 }}
               />
             </label>
-            <Button variant="secondary" size="sm" onClick={() => setCreateModalOpen(true)}>
+            <Button variant="primary" size="sm" onClick={() => setCreateModalOpen(true)}>
               <Plus size={16} />
               {t("新建")}
             </Button>
@@ -326,7 +328,7 @@ export function RulesPage() {
       </Card>
 
       <Card className="platform-cards-container subscriptions-table-card rules-table-card">
-        {rulesQuery.isLoading ? <p className="muted">{t("正在加载规则...")}</p> : null}
+        {rulesQuery.isLoading ? <LoadingSkeleton label={t("正在加载规则...")} rows={4} /> : null}
 
         {rulesQuery.isError ? (
           <div className="callout callout-error">
@@ -335,11 +337,13 @@ export function RulesPage() {
           </div>
         ) : null}
 
-        {!rulesQuery.isLoading && !rules.length ? (
-          <div className="empty-box">
-            <Sparkles size={16} />
-            <p>{t("没有匹配规则")}</p>
-          </div>
+        {rulesQuery.isSuccess && !rules.length ? (
+          <EmptyState
+            icon={Regex}
+            message={t("没有匹配规则")}
+            action={search.trim() ? t("重置筛选") : t("新建规则")}
+            onAction={search.trim() ? () => setSearch("") : () => setCreateModalOpen(true)}
+          />
         ) : null}
 
         {rules.length ? (

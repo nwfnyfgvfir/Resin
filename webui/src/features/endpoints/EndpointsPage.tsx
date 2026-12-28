@@ -489,7 +489,7 @@ export function EndpointsPage() {
             <p>{t("共 {{count}} 个接入点", { count: totalEndpoints })}</p>
           </div>
           <div className="endpoint-toolbar-actions">
-            <Button variant="secondary" size="sm" onClick={openCreateModal}>
+            <Button variant="primary" size="sm" onClick={openCreateModal}>
               <Plus size={16} />
               {t("新建")}
             </Button>

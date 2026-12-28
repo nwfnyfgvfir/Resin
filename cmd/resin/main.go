@@ -188,6 +188,7 @@ func newGeoIPService(
 		UpdateSchedule: updateSchedule,
 		Downloader:     downloader,
 		OpenDB:         geoip.MMDBOpen,
+		EnableASN:      true,
 	})
 	return geoSvc
 }

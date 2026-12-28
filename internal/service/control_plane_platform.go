@@ -598,6 +598,9 @@ type NodeSummary struct {
 	CircuitOpenSince                 *string   `json:"circuit_open_since"`
 	FailureCount                     int       `json:"failure_count"`
 	EgressIP                         string    `json:"egress_ip,omitempty"`
+	ASN                              uint32    `json:"asn,omitempty"`
+	ASOrganization                   string    `json:"as_organization,omitempty"`
+	ASCategory                       string    `json:"as_category,omitempty"`
 	Region                           string    `json:"region,omitempty"`
 	LastEgressUpdate                 string    `json:"last_egress_update,omitempty"`
 	LastLatencyProbeAttempt          string    `json:"last_latency_probe_attempt,omitempty"`

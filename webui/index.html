@@ -2,6 +2,16 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      // Apply an explicit preference before the first paint.
+      try {
+        const theme = localStorage.getItem("resin.webui.theme");
+        if (theme === "light" || theme === "dark") document.documentElement.style.colorScheme = theme;
+      } catch {
+        // Keep the system scheme if storage is unavailable.
+      }
+    </script>
     <link rel="icon" type="image/svg+xml" href="%BASE_URL%vite.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>Resin · Sticky Proxy Pool</title>

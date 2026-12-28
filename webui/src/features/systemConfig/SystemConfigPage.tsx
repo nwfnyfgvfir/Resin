@@ -4,6 +4,8 @@ import { useMemo, useState } from "react";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
+import { LoadingSkeleton } from "../../components/ui/LoadingSkeleton";
+import { Select } from "../../components/ui/Select";
 import { Input } from "../../components/ui/Input";
 import { Switch } from "../../components/ui/Switch";
 import { Textarea } from "../../components/ui/Textarea";
@@ -269,6 +271,52 @@ function buildPatch(current: RuntimeConfig, next: RuntimeConfig): RuntimeConfigP
   return patch;
 }
 
+const runtimeSections = [
+  { id: "config-health", label: "基础与健康检查" },
+  { id: "config-logs", label: "请求日志" },
+  { id: "config-routing", label: "探测与路由" },
+  { id: "config-storage", label: "持久化策略" },
+];
+
+const staticSections = [
+  { id: "config-paths", label: "目录与端口" },
+  { id: "config-limits", label: "全局限额与性能调优" },
+  { id: "config-fallback", label: "默认平台回退规则" },
+  { id: "config-log-storage", label: "请求日志落库" },
+  { id: "config-metrics", label: "可观测性指标" },
+  { id: "config-auth", label: "服务鉴权状态" },
+];
+
+function ConfigNavigation({ showStatic }: { showStatic: boolean }) {
+  const { t } = useI18n();
+  const jumpTo = (id: string) => {
+    const target = document.getElementById(id);
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView({ block: "start" });
+  };
+
+  return (
+    <nav className="syscfg-nav" aria-label={t("配置导航")}>
+      {runtimeSections.map(({ id, label }) => (
+        <Button key={id} size="sm" variant="ghost" onClick={() => jumpTo(id)}>{t(label)}</Button>
+      ))}
+      <Select aria-label={t("配置导航")} value="" onChange={(event) => jumpTo(event.target.value)}>
+        <option disabled value="">{t("配置导航")}</option>
+        <optgroup label={t("运行时配置")}>
+          {runtimeSections.map(({ id, label }) => <option key={id} value={id}>{t(label)}</option>)}
+        </optgroup>
+        {showStatic && (
+          <optgroup label={t("静态配置")}>
+            {staticSections.map(({ id, label }) => <option key={id} value={id}>{t(label)}</option>)}
+          </optgroup>
+        )}
+        <option value="config-summary">{t("变更摘要")}</option>
+      </Select>
+      <Button size="sm" variant="secondary" onClick={() => jumpTo("config-summary")}>{t("变更摘要")}</Button>
+    </nav>
+  );
+}
+
 export function SystemConfigPage() {
   const { t } = useI18n();
   const [draftForm, setDraftForm] = useState<RuntimeConfigForm | null>(null);
@@ -467,7 +515,7 @@ export function SystemConfigPage() {
 
       {!form ? (
         <Card className="syscfg-form-card platform-directory-card">
-          {(configQuery.isLoading || envConfigQuery.isLoading) ? <p className="muted">{t("正在加载配置...")}</p> : null}
+          {(configQuery.isLoading || envConfigQuery.isLoading) ? <LoadingSkeleton label={t("正在加载配置...")} rows={5} /> : null}
           {configQuery.isError ? (
             <div className="callout callout-error">
               <AlertTriangle size={14} />
@@ -483,7 +531,8 @@ export function SystemConfigPage() {
         </Card>
       ) : (
         <div className="syscfg-layout">
-          <div className="syscfg-main" style={{ display: "flex", flexDirection: "column", gap: "24px" }}>
+          <ConfigNavigation showStatic={!!envBaseline} />
+          <div className="syscfg-main">
             <Card className="syscfg-form-card platform-directory-card">
               <div className="detail-header">
                 <div>
@@ -496,9 +545,19 @@ export function SystemConfigPage() {
                 </Button>
               </div>
 
-              <section className="syscfg-section">
+              <section id="config-health" className="syscfg-section" tabIndex={-1}>
                 <h4>{t("基础与健康检查")}</h4>
-                <div className="form-grid">
+                <div className="syscfg-checkbox-grid">
+                  <div className="syscfg-toggle">
+                    <div style={{ display: "flex", alignItems: "center" }}>
+                      <span className="field-label" style={{ margin: 0, fontWeight: 500 }}>{t("节点全部删除后自动删除订阅")}</span>
+                      {renderRestoreButton("auto_delete_empty_subscriptions_enabled")}
+                    </div>
+                    <Switch
+                      checked={form.auto_delete_empty_subscriptions_enabled}
+                      onChange={(event) => setFormField("auto_delete_empty_subscriptions_enabled", event.target.checked)}
+                    />
+                  </div>
                   <div className="field-group">
                     <div style={{ display: "flex", alignItems: "center" }}>
                       <label className="field-label" htmlFor="sys-max-fail" style={{ margin: 0 }}>
@@ -514,9 +573,7 @@ export function SystemConfigPage() {
                       onChange={(event) => setFormField("max_consecutive_failures", event.target.value)}
                     />
                   </div>
-                </div>
-                <div className="syscfg-checkbox-grid" style={{ marginTop: "16px" }}>
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", background: "var(--surface-sunken, rgba(0,0,0,0.02))", padding: "12px 16px", borderRadius: "8px", border: "1px solid var(--border)" }}>
+                  <div className="syscfg-toggle">
                     <div style={{ display: "flex", alignItems: "center" }}>
                       <span className="field-label" style={{ margin: 0, fontWeight: 500 }}>{t("自动删除不可用节点")}</span>
                       {renderRestoreButton("auto_remove_unhealthy_nodes_enabled")}
@@ -540,25 +597,13 @@ export function SystemConfigPage() {
                       disabled={!form.auto_remove_unhealthy_nodes_enabled}
                     />
                   </div>
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", background: "var(--surface-sunken, rgba(0,0,0,0.02))", padding: "12px 16px", borderRadius: "8px", border: "1px solid var(--border)" }}>
+                  <div className="syscfg-toggle">
                     <div style={{ display: "flex", alignItems: "center" }}>
-                      <span className="field-label" style={{ margin: 0, fontWeight: 500 }}>{t("节点全部删除后自动删除订阅")}</span>
-                      {renderRestoreButton("auto_delete_empty_subscriptions_enabled")}
-                    </div>
-                    <Switch
-                      checked={form.auto_delete_empty_subscriptions_enabled}
-                      onChange={(event) => setFormField("auto_delete_empty_subscriptions_enabled", event.target.checked)}
-                    />
-                  </div>
-                </div>
-                <div className="form-grid" style={{ marginTop: "16px" }}>
-                  <div className="field-group">
-                    <label className="field-label" htmlFor="sys-auto-high-latency">{t("自动清理高延迟节点")}</label>
-                    <div style={{ display: "flex", alignItems: "center" }}>
-                      <Switch id="sys-auto-high-latency" checked={form.auto_remove_high_latency_nodes_enabled}
-                        onChange={(event) => setFormField("auto_remove_high_latency_nodes_enabled", event.target.checked)} />
+                      <label className="field-label" htmlFor="sys-auto-high-latency">{t("自动清理高延迟节点")}</label>
                       {renderRestoreButton("auto_remove_high_latency_nodes_enabled")}
                     </div>
+                    <Switch id="sys-auto-high-latency" checked={form.auto_remove_high_latency_nodes_enabled}
+                      onChange={(event) => setFormField("auto_remove_high_latency_nodes_enabled", event.target.checked)} />
                   </div>
                   <div className="field-group">
                     <div style={{ display: "flex", alignItems: "center" }}>
@@ -570,20 +615,22 @@ export function SystemConfigPage() {
                       onChange={(event) => setFormField("auto_remove_high_latency_nodes_threshold_ms", event.target.value)} />
                   </div>
                 </div>
-                <p className="field-hint">{t("自动清理按参考延迟判断，超过阈值才会清理；没有延迟数据的节点会保留。")}</p>
-                <p className="field-hint">{t("自动清理需连续至少 3 次有效测速超标，样本跨度至少 10 分钟；恢复到阈值内、测速失败或设置变更后重新观察。")}</p>
-                <p className="field-hint" style={{ marginTop: "8px" }}>
-                  {t("启用后，所有非临时订阅中持续熔断或出站构建失败的节点会在延迟到期后被自动删除。临时订阅仍使用各自的驱逐延迟。")}
-                </p>
-                <p className="field-hint">
-                  {t("开启“节点全部删除后自动删除订阅”后，当订阅内所有节点都被自动删除时，订阅本身也会被一并删除。")}
-                </p>
+                <div className="syscfg-help">
+                  <p className="field-hint">{t("自动清理按参考延迟判断，超过阈值才会清理；没有延迟数据的节点会保留。")}</p>
+                  <p className="field-hint">{t("自动清理需连续至少 3 次有效测速超标，样本跨度至少 10 分钟；恢复到阈值内、测速失败或设置变更后重新观察。")}</p>
+                  <p className="field-hint">
+                    {t("启用后，所有非临时订阅中持续熔断或出站构建失败的节点会在延迟到期后被自动删除。临时订阅仍使用各自的驱逐延迟。")}
+                  </p>
+                  <p className="field-hint">
+                    {t("开启“节点全部删除后自动删除订阅”后，当订阅内所有节点都被自动删除时，订阅本身也会被一并删除。")}
+                  </p>
+                </div>
               </section>
 
-              <section className="syscfg-section">
+              <section id="config-logs" className="syscfg-section" tabIndex={-1}>
                 <h4>{t("请求日志")}</h4>
                 <div className="syscfg-checkbox-grid">
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", background: "var(--surface-sunken, rgba(0,0,0,0.02))", padding: "12px 16px", borderRadius: "8px", border: "1px solid var(--border)" }}>
+                  <div className="syscfg-toggle">
                     <div style={{ display: "flex", alignItems: "center" }}>
                       <span className="field-label" style={{ margin: 0, fontWeight: 500 }}>{t("启用请求日志")}</span>
                       {renderRestoreButton("request_log_enabled")}
@@ -593,7 +640,7 @@ export function SystemConfigPage() {
                       onChange={(event) => setFormField("request_log_enabled", event.target.checked)}
                     />
                   </div>
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", background: "var(--surface-sunken, rgba(0,0,0,0.02))", padding: "12px 16px", borderRadius: "8px", border: "1px solid var(--border)" }}>
+                  <div className="syscfg-toggle">
                     <div style={{ display: "flex", alignItems: "center" }}>
                       <span className="field-label" style={{ margin: 0, fontWeight: 500 }}>{t("记录详细反代日志")}</span>
                       {renderRestoreButton("reverse_proxy_log_detail_enabled")}
@@ -672,7 +719,7 @@ export function SystemConfigPage() {
                 </div>
               </section>
 
-              <section className="syscfg-section">
+              <section id="config-routing" className="syscfg-section" tabIndex={-1}>
                 <h4>{t("探测与路由")}</h4>
                 <div className="form-grid">
                   <div className="field-group field-span-2">
@@ -777,7 +824,7 @@ export function SystemConfigPage() {
                 </div>
               </section>
 
-              <section className="syscfg-section">
+              <section id="config-storage" className="syscfg-section" tabIndex={-1}>
                 <h4>{t("持久化策略")}</h4>
                 <div className="form-grid">
                   <div className="field-group">
@@ -835,7 +882,7 @@ export function SystemConfigPage() {
                   </Button>
                 </div>
 
-                <section className="syscfg-section">
+                <section id="config-paths" className="syscfg-section" tabIndex={-1}>
                   <h4>{t("目录与端口")}</h4>
                   <div className="form-grid">
                     <div className="field-group">
@@ -865,7 +912,7 @@ export function SystemConfigPage() {
                   </div>
                 </section>
 
-                <section className="syscfg-section">
+                <section id="config-limits" className="syscfg-section" tabIndex={-1}>
                   <h4>{t("全局限额与性能调优")}</h4>
                   <div className="form-grid">
                     <div className="field-group">
@@ -925,7 +972,7 @@ export function SystemConfigPage() {
                   </div>
                 </section>
 
-                <section className="syscfg-section">
+                <section id="config-fallback" className="syscfg-section" tabIndex={-1}>
                   <h4>{t("默认平台回退规则")}</h4>
                   <div className="form-grid">
                     <div className="field-group">
@@ -968,7 +1015,7 @@ export function SystemConfigPage() {
                   </div>
                 </section>
 
-                <section className="syscfg-section">
+                <section id="config-log-storage" className="syscfg-section" tabIndex={-1}>
                   <h4>{t("请求日志落库")}</h4>
                   <div className="form-grid">
                     <div className="field-group">
@@ -994,7 +1041,7 @@ export function SystemConfigPage() {
                   </div>
                 </section>
 
-                <section className="syscfg-section">
+                <section id="config-metrics" className="syscfg-section" tabIndex={-1}>
                   <h4>{t("可观测性指标")}</h4>
                   <div className="form-grid">
                     <div className="field-group">
@@ -1036,14 +1083,14 @@ export function SystemConfigPage() {
                   </div>
                 </section>
 
-                <section className="syscfg-section">
+                <section id="config-auth" className="syscfg-section" tabIndex={-1}>
                   <h4>{t("服务鉴权状态")}</h4>
                   <div className="syscfg-checkbox-grid">
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", background: "var(--surface-sunken, rgba(0,0,0,0.02))", padding: "12px 16px", borderRadius: "8px", border: "1px solid var(--border)", opacity: 0.7 }}>
+                    <div className="syscfg-toggle">
                       <span className="field-label" style={{ margin: 0, fontWeight: 500 }}>{t("已配置管理端令牌")}</span>
                       <Switch checked={envBaseline.admin_token_set} disabled />
                     </div>
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", background: "var(--surface-sunken, rgba(0,0,0,0.02))", padding: "12px 16px", borderRadius: "8px", border: "1px solid var(--border)", opacity: 0.7 }}>
+                    <div className="syscfg-toggle">
                       <span className="field-label" style={{ margin: 0, fontWeight: 500 }}>{t("已配置代理令牌")}</span>
                       <Switch checked={envBaseline.proxy_token_set} disabled />
                     </div>
@@ -1053,7 +1100,7 @@ export function SystemConfigPage() {
             )}
           </div>
 
-          <div className="syscfg-side">
+          <div className="syscfg-side" id="config-summary" tabIndex={-1}>
             <Card className="syscfg-summary-card platform-directory-card">
               <div className="detail-header">
                 <div>
@@ -1085,14 +1132,15 @@ export function SystemConfigPage() {
               )}
 
               <div style={{ marginTop: "16px" }}>
-                <p style={{ fontSize: "12px", color: "var(--text-muted)", marginBottom: "8px" }}>
+                <label className="syscfg-preview-label" htmlFor="config-preview">
                   {t("保存内容预览")} {customPatchText !== null && <span style={{ color: "var(--primary)" }}>{t("(已手动修改)")}</span>}
-                </p>
+                </label>
                 <Textarea
+                  id="config-preview"
                   value={displayedPatchText}
                   onChange={handlePatchEdit}
                   rows={10}
-                  style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace', fontSize: "12px", width: "100%", resize: "vertical", backgroundColor: "var(--surface-sunken)", border: "1px solid var(--border)", borderRadius: "var(--radius)" }}
+                  className="syscfg-preview-input"
                   spellCheck={false}
                 />
               </div>

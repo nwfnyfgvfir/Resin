@@ -1,11 +1,13 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createColumnHelper } from "@tanstack/react-table";
-import { AlertTriangle, ArrowDown, ArrowUp, Copy, Eraser, Globe, RefreshCw, SlidersHorizontal, Sparkles, X, Zap } from "lucide-react";
+import { AlertTriangle, ArrowDown, ArrowUp, ChevronDown, Copy, Eraser, Globe, Network, RefreshCw, RotateCcw, SlidersHorizontal, X, Zap } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useLocation } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import { DataTable } from "../../components/ui/DataTable";
+import { EmptyState } from "../../components/ui/EmptyState";
+import { LoadingSkeleton } from "../../components/ui/LoadingSkeleton";
 import { Card } from "../../components/ui/Card";
 import { Input } from "../../components/ui/Input";
 import { OffsetPagination } from "../../components/ui/OffsetPagination";
@@ -35,6 +37,7 @@ type NodeFilterDraft = {
   tag_keyword: string;
   region: string;
   egress_ip: string;
+  as_category: NonNullable<NodeListFilters["as_category"]> | "";
   status: NodeStatusFilter;
 };
 
@@ -44,6 +47,7 @@ const defaultFilterDraft: NodeFilterDraft = {
   tag_keyword: "",
   region: "",
   egress_ip: "",
+  as_category: "",
   status: "all",
 };
 
@@ -113,6 +117,7 @@ function trimQueryValue(params: URLSearchParams, key: string): string {
 function draftFromQuery(search: string): NodeFilterDraft {
   const params = new URLSearchParams(search);
   const tagKeyword = trimQueryValue(params, "tag_keyword") || trimQueryValue(params, "tag");
+  const category = trimQueryValue(params, "as_category").toLowerCase();
 
   return {
     platform_id: trimQueryValue(params, "platform_id"),
@@ -120,6 +125,7 @@ function draftFromQuery(search: string): NodeFilterDraft {
     tag_keyword: tagKeyword,
     region: trimQueryValue(params, "region").toUpperCase(),
     egress_ip: trimQueryValue(params, "egress_ip"),
+    as_category: category === "isp" || category === "hosting" ? category : "",
     status: statusFromQuery(params),
   };
 }
@@ -160,6 +166,7 @@ function draftToActiveFilters(draft: NodeFilterDraft): NodeListFilters {
     tag_keyword: draft.tag_keyword,
     region: draft.region,
     egress_ip: draft.egress_ip,
+    as_category: draft.as_category || undefined,
     enabled,
     circuit_open,
     has_outbound,
@@ -205,7 +212,7 @@ function referenceLatencyColor(latencyMs: number): string {
     return "var(--text-secondary)";
   }
   if (latencyMs <= 400) {
-    return "var(--success)";
+    return "var(--success-text)";
   }
   if (latencyMs <= 1000) {
     return "var(--warning)";
@@ -238,14 +245,97 @@ function sortIndicator(active: boolean, order: SortOrder): string {
   return order === "asc" ? "▲" : "▼";
 }
 
-function regionToFlag(region: string | undefined): string {
-  if (!region || region.length !== 2) {
-    return region || "-";
+const flags = import.meta.glob<string>("/node_modules/country-flag-icons/3x2/*.svg", {
+  eager: true,
+  query: "?url&no-inline",
+  import: "default",
+});
+
+function RegionLabel({ region }: { region?: string }) {
+  const code = region?.toUpperCase() ?? "";
+  const name = code.length === 2 ? getRegionName(code) : undefined;
+  const src = flags[`/node_modules/country-flag-icons/3x2/${code}.svg`];
+  return (
+    <span className="region-label" title={name ? `${code} · ${name}` : code}>
+      {src && <img width={18} height={12} src={src} alt="" loading="lazy" />}
+      <span>{name ?? (code || "—")}</span>
+    </span>
+  );
+}
+
+function networkLabel(node: NodeSummary) {
+  const asn = node.asn ? `AS${node.asn}` : "";
+  return [node.as_organization, asn].filter(Boolean).join(" · ");
+}
+
+function NetworkTypeBadge({ category }: { category: NodeSummary["as_category"] }) {
+  const { t } = useI18n();
+  if (category === "isp") {
+    return <Badge variant="info" title={t("互联网接入服务商，含固定宽带和移动网络")}>ISP</Badge>;
   }
-  const code = region.toUpperCase();
-  const flag = String.fromCodePoint(...[...code].map((c) => c.charCodeAt(0) + 127397));
-  const name = getRegionName(code);
-  return name ? `${flag} ${code} (${name})` : `${flag} ${code}`;
+  if (category === "hosting") {
+    return <Badge variant="accent" title={t("托管、云服务或内容分发网络")}>{t("机房")}</Badge>;
+  }
+  if (category === "other") {
+    return <Badge variant="muted" title={t("企业、教育科研或政府等网络")}>{t("其他")}</Badge>;
+  }
+  return <Badge variant="muted" title={t("暂无网络类型数据")}>{t("未知")}</Badge>;
+}
+
+type ShowToast = ReturnType<typeof useToast>["showToast"];
+
+function CopyableIP({ ip, showToast }: { ip: string; showToast: ShowToast }) {
+  const { t } = useI18n();
+  const addressRef = useRef<HTMLSpanElement>(null);
+  const label = t("复制出口 IP {{ip}}", { ip });
+
+  return (
+    <button
+      className="node-ip-copy"
+      type="button"
+      title={label}
+      aria-label={label}
+      onClick={async (event) => {
+        event.stopPropagation();
+        const address = addressRef.current;
+        if (!address) return;
+        try {
+          if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(ip);
+          } else {
+            const selection = window.getSelection();
+            if (!selection) throw new Error("Selection unavailable");
+            selection.selectAllChildren(address);
+            if (!document.execCommand("copy")) throw new Error("Copy failed");
+            selection.removeAllRanges();
+          }
+          showToast("success", t("已复制出口 IP"));
+        } catch {
+          window.getSelection()?.selectAllChildren(address);
+          showToast("error", t("复制失败，请手动复制 IP"));
+        }
+      }}
+    >
+      <span ref={addressRef}>{ip}</span>
+      <Copy size={13} aria-hidden="true" />
+    </button>
+  );
+}
+
+function EgressCell({ node, showToast }: { node: NodeSummary; showToast: ShowToast }) {
+  if (!node.egress_ip) return "—";
+  const network = networkLabel(node);
+  return (
+    <div className="node-egress">
+      <CopyableIP ip={node.egress_ip} showToast={showToast} />
+      <div className="node-network-meta">
+        <NetworkTypeBadge category={node.as_category} />
+        {network && (
+          <span className="node-egress-owner" title={network}>{node.as_organization || network}</span>
+        )}
+      </div>
+    </div>
+  );
 }
 
 function decodeNodeExportContent(content: NodeExportText): string {
@@ -271,6 +361,8 @@ async function copyNodeExportToClipboard(content: NodeExportText) {
 export function NodesPage() {
   const { t } = useI18n();
   const location = useLocation();
+  const navigate = useNavigate();
+  const [cleanupExpanded, setCleanupExpanded] = useState(false);
   const [draftFilters, setDraftFilters] = useState<NodeFilterDraft>(() => draftFromQuery(location.search));
   const [activeFilters, setActiveFilters] = useState<NodeListFilters>(() =>
     draftToActiveFilters(draftFromQuery(location.search))
@@ -328,7 +420,10 @@ export function NodesPage() {
         offset: page * pageSize,
       }),
     refetchInterval: 30_000,
-    placeholderData: (prev) => prev,
+    placeholderData: (prev, previousQuery) => {
+      const previousFilters = previousQuery?.queryKey[1] as NodeListFilters | undefined;
+      return previousFilters?.as_category === activeFilters.as_category ? prev : undefined;
+    },
   });
 
   const nodesPage = nodesQuery.data ?? {
@@ -583,6 +678,7 @@ export function NodesPage() {
 
   const col = createColumnHelper<NodeSummary>();
   const hasExtraFilters = Boolean(draftFilters.platform_id || draftFilters.subscription_id || draftFilters.egress_ip || draftFilters.status !== "all");
+  const hasFilters = Boolean(hasExtraFilters || draftFilters.tag_keyword || draftFilters.region || draftFilters.as_category);
 
   const nodeColumns = [
     col.display({
@@ -658,25 +754,11 @@ export function NodesPage() {
           <span>{sortIndicator(sortBy === "region", sortOrder)}</span>
         </button>
       ),
-      cell: (info) => {
-        const val = regionToFlag(info.getValue());
-        return (
-          <div className="node-cell-short" title={val}>
-            {val}
-          </div>
-        );
-      },
+      cell: (info) => <RegionLabel region={info.getValue()} />,
     }),
     col.accessor("egress_ip", {
-      header: t("出口 IP"),
-      cell: (info) => {
-        const val = info.getValue() || "-";
-        return (
-          <div className="node-cell-short" title={val}>
-            {val}
-          </div>
-        );
-      },
+      header: t("出口 IP / 网络归属"),
+      cell: (info) => <EgressCell node={info.row.original} showToast={showToast} />,
     }),
     col.display({
       id: "reference_latency_ms",
@@ -830,6 +912,24 @@ export function NodesPage() {
               <RegionSelect id="node-region" value={draftFilters.region} onChange={(code) => handleFilterChange("region", code)} />
             </div>
 
+            <div className="node-filter-field node-network-filter">
+              <span id="node-network-label">{t("网络类型")}</span>
+              <div role="group" aria-labelledby="node-network-label">
+                {(["", "hosting", "isp"] as const).map((category) => (
+                  <button
+                    type="button"
+                    key={category}
+                    aria-pressed={draftFilters.as_category === category}
+                    onClick={() => {
+                      if (category !== draftFilters.as_category) handleFilterChange("as_category", category);
+                    }}
+                  >
+                    {category === "hosting" ? t("机房") : category === "isp" ? "ISP" : t("全部")}
+                  </button>
+                ))}
+              </div>
+            </div>
+
             <div id="node-extra-filters" className="node-extra-filters" data-expanded={filtersExpanded}>
               <div className="node-filter-field">
                 <label htmlFor="node-platform-id">{t("被此平台路由")}</label>
@@ -899,28 +999,38 @@ export function NodesPage() {
                 {t("刷新")}
               </Button>
               <Button size="sm" variant="secondary" onClick={resetFilters}>
-                <Eraser size={16} />
+                <RotateCcw size={16} />
                 {t("重置")}
+              </Button>
+              <Button
+                className="node-cleanup-toggle" variant="secondary" size="sm"
+                aria-expanded={cleanupExpanded}
+                aria-controls="node-cleanup-content"
+                onClick={() => setCleanupExpanded((open) => !open)}
+              >
+                <Eraser size={16} />
+                {t("节点清理")}
+                <ChevronDown size={14} />
               </Button>
             </div>
           </div>
         </div>
+        <NodeCleanupPanel
+          expanded={cleanupExpanded}
+          selectedHashes={selectedNodeHashes}
+          onClearSelection={() => setSelectedNodeHashes(new Set())}
+          showToast={showToast}
+          onCleaned={(result) => {
+            const cleaned = new Set(result.cleaned_node_hashes);
+            setSelectedNodeHashes((previous) => new Set([...previous].filter((hash) => !cleaned.has(hash))));
+            if (cleaned.has(selectedNodeHash)) setDrawerOpen(false);
+            if (result.cleaned_count) setPage(0);
+          }}
+        />
       </Card>
 
-      <NodeCleanupPanel
-        selectedHashes={selectedNodeHashes}
-        onClearSelection={() => setSelectedNodeHashes(new Set())}
-        showToast={showToast}
-        onCleaned={(result) => {
-          const cleaned = new Set(result.cleaned_node_hashes);
-          setSelectedNodeHashes((previous) => new Set([...previous].filter((hash) => !cleaned.has(hash))));
-          if (cleaned.has(selectedNodeHash)) setDrawerOpen(false);
-          if (result.cleaned_count) setPage(0);
-        }}
-      />
-
       <Card className="nodes-table-card platform-cards-container subscriptions-table-card">
-        {nodesQuery.isLoading ? <p className="muted">{t("正在加载节点数据...")}</p> : null}
+        {nodesQuery.isLoading ? <LoadingSkeleton label={t("正在加载节点数据...")} rows={4} /> : null}
 
         {nodesQuery.isError ? (
           <div className="callout callout-error">
@@ -929,11 +1039,13 @@ export function NodesPage() {
           </div>
         ) : null}
 
-        {!nodesQuery.isLoading && !nodes.length ? (
-          <div className="empty-box">
-            <Sparkles size={16} />
-            <p>{t("没有匹配的节点")}</p>
-          </div>
+        {nodesQuery.isSuccess && !nodes.length ? (
+          <EmptyState
+            icon={Network}
+            message={t("没有匹配的节点")}
+            action={hasFilters ? t("重置筛选") : t("订阅管理")}
+            onAction={hasFilters ? resetFilters : () => navigate("/subscriptions")}
+          />
         ) : null}
 
         {nodes.length ? (
@@ -945,7 +1057,7 @@ export function NodesPage() {
             className="data-table-node-pool"
             compactLabels={{
               region: t("区域"),
-              egress_ip: t("出口 IP"),
+              egress_ip: t("出口 IP / 网络归属"),
               reference_latency_ms: t("参考延迟"),
               failure_count: t("连续失败"),
             }}
@@ -1041,8 +1153,9 @@ export function NodesPage() {
                   </div>
                   <div>
                     <span>{t("出口 / 区域")}</span>
-                    <p>
-                      {detailNode.egress_ip || "-"} / {regionToFlag(detailNode.region)}
+                    <p className="node-detail-address">
+                      {detailNode.egress_ip ? <CopyableIP ip={detailNode.egress_ip} showToast={showToast} /> : "-"}
+                      <RegionLabel region={detailNode.region} />
                     </p>
                   </div>
                   <div>
@@ -1059,6 +1172,16 @@ export function NodesPage() {
                     <span>{t("上次探测")}</span>
                     <p>{formatDateTime(detailNode.last_latency_probe_attempt || "")}</p>
                   </div>
+                  {detailNode.egress_ip && (
+                    <div className="node-network-detail">
+                      <span>{t("网络归属 / ASN")}</span>
+                      <p className="node-network-meta">
+                        <NetworkTypeBadge category={detailNode.as_category} />
+                        {networkLabel(detailNode)}
+                      </p>
+                      <small>{t("按自治系统的主营业务分类。机房包括云服务和内容分发网络。ISP 也包括移动网络，无法据此确认家宽。")}</small>
+                    </div>
+                  )}
                 </div>
 
                 {detailNode.last_error ? (

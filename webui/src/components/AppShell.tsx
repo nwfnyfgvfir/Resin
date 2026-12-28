@@ -9,6 +9,8 @@ import {
   Logs,
   Menu,
   Network,
+  PanelLeftClose,
+  PanelLeftOpen,
   Regex,
   Rss,
   Server,
@@ -16,7 +18,7 @@ import {
   X,
 } from "lucide-react";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
-import { motion } from "framer-motion";
+import { motion, useReducedMotion } from "framer-motion";
 import { Button } from "./ui/Button";
 import { cn } from "../lib/cn";
 import { apiRequest } from "../lib/api-client";
@@ -24,6 +26,7 @@ import { useAuthStore } from "../features/auth/auth-store";
 import { getEnvConfig } from "../features/systemConfig/api";
 import { useI18n } from "../i18n";
 import { LanguageSwitcher } from "./LanguageSwitcher";
+import { ThemeSwitcher } from "./ThemeSwitcher";
 
 type NavItem = {
   label: string;
@@ -31,17 +34,33 @@ type NavItem = {
   icon: typeof LayoutDashboard;
 };
 
-const navItems: NavItem[] = [
-  { label: "总览看板", path: "/dashboard", icon: LayoutDashboard },
-  { label: "平台管理", path: "/platforms", icon: Server },
-  { label: "订阅管理", path: "/subscriptions", icon: Rss },
-  { label: "节点池", path: "/nodes", icon: Network },
-  { label: "接入点", path: "/endpoints", icon: Cable },
-  { label: "请求头规则", path: "/rules", icon: Regex },
-  { label: "请求日志", path: "/request-logs", icon: Logs },
-  { label: "资源", path: "/resources", icon: Database },
-  { label: "系统配置", path: "/system-config", icon: Settings },
+const navGroups: { label: string; items: NavItem[] }[] = [
+  {
+    label: "监控",
+    items: [
+      { label: "总览看板", path: "/dashboard", icon: LayoutDashboard },
+      { label: "请求日志", path: "/request-logs", icon: Logs },
+    ],
+  },
+  {
+    label: "管理",
+    items: [
+      { label: "平台管理", path: "/platforms", icon: Server },
+      { label: "订阅管理", path: "/subscriptions", icon: Rss },
+      { label: "节点池", path: "/nodes", icon: Network },
+      { label: "接入点", path: "/endpoints", icon: Cable },
+      { label: "请求头规则", path: "/rules", icon: Regex },
+    ],
+  },
+  {
+    label: "系统",
+    items: [
+      { label: "资源", path: "/resources", icon: Database },
+      { label: "系统配置", path: "/system-config", icon: Settings },
+    ],
+  },
 ];
+const navItems = navGroups.flatMap((group) => group.items);
 
 type SystemInfoResponse = {
   version: string;
@@ -54,6 +73,9 @@ export function AppShell() {
   const navigate = useNavigate();
   const { pathname } = useLocation();
   const menu = useRef<HTMLDialogElement>(null);
+  const reduceMotion = useReducedMotion();
+  const [collapsed, setCollapsed] = useState(false);
+  const sidebarAction = collapsed ? t("展开侧栏") : t("收起侧栏");
   const [menuOpen, setMenuOpen] = useState(false);
   const envConfigQuery = useQuery({
     queryKey: ["system-config-env", "shell"],
@@ -133,8 +155,11 @@ export function AppShell() {
             </span>
           ) : null}
         </div>
-        <p className="brand-subtitle">{t("高性能粘性代理池 · 管理面板")}</p>
-        {persistenceLabel ? <p className="brand-meta">{t("数据库类型")}: {persistenceLabel}</p> : null}
+        {persistenceLabel ? (
+          <p className="brand-meta" title={t("数据库类型")}>
+            <Database size={12} aria-hidden="true" /> {persistenceLabel}
+          </p>
+        ) : null}
       </div>
     </div>
   );
@@ -143,24 +168,37 @@ export function AppShell() {
     <>
       <div className="sidebar-main">
         <nav className="nav-list" aria-label={t("主导航")}>
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            return (
-              <NavLink
-                key={item.path}
-                to={item.path}
-                onClick={closeMenuAfterNavigation}
-                className={({ isActive }) => cn("nav-item", isActive && "nav-item-active")}
-              >
-                <Icon size={16} />
-                <span>{t(item.label)}</span>
-              </NavLink>
-            );
-          })}
+          {navGroups.map((group) => (
+            <div key={group.label} className="nav-group" role="group" aria-label={t(group.label)}>
+              <p className="nav-group-title" aria-hidden="true">{t(group.label)}</p>
+              {group.items.map(({ path, icon: Icon, label }) => (
+                <NavLink
+                  key={path}
+                  to={path}
+                  title={t(label)}
+                  aria-label={t(label)}
+                  onClick={closeMenuAfterNavigation}
+                  className={({ isActive }) => cn("nav-item", isActive && "nav-item-active")}
+                >
+                  <Icon size={18} />
+                  <span>{t(label)}</span>
+                </NavLink>
+              ))}
+            </div>
+          ))}
         </nav>
       </div>
 
       <div className="sidebar-bottom">
+        {showAuthWarning && (
+          <Button
+            className="sidebar-warning-toggle" size="sm" variant="ghost"
+            aria-label={t("安全警告")} title={authWarnings.join("\n")}
+            onClick={() => setCollapsed(false)}
+          >
+            <AlertTriangle size={18} />
+          </Button>
+        )}
         {showAuthWarning ? (
           <div className="callout callout-warning sidebar-warning" role="alert">
             <AlertTriangle size={16} />
@@ -177,6 +215,7 @@ export function AppShell() {
 
         {!token ? <p className="sidebar-hint">{t("当前为免认证访问模式")}</p> : null}
 
+        <ThemeSwitcher />
         <div className="sidebar-tools">
           {token ? (
             <Button
@@ -199,9 +238,18 @@ export function AppShell() {
   );
 
   return (
-    <div className="app-layout">
+    <div className={cn("app-layout", collapsed && "sidebar-collapsed")}>
       <aside className="sidebar">
-        {brand}
+        <div className="sidebar-brand">
+          {brand}
+          <Button
+            className="sidebar-toggle" size="sm" variant="ghost"
+            aria-expanded={!collapsed} aria-label={sidebarAction} title={sidebarAction}
+            onClick={() => setCollapsed((value) => !value)}
+          >
+            {collapsed ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}
+          </Button>
+        </div>
         {navigation}
       </aside>
 
@@ -254,9 +302,9 @@ export function AppShell() {
       <main className="main">
         <motion.div
           key="content"
-          initial={{ opacity: 0 }}
+          initial={reduceMotion ? false : { opacity: 0 }}
           animate={{ opacity: 1 }}
-          transition={{ duration: 0.24, ease: "easeOut" }}
+          transition={{ duration: 0.18, ease: "easeOut" }}
           className="content"
         >
           <Suspense fallback={<p className="muted" role="status">{t("正在加载页面...")}</p>}>

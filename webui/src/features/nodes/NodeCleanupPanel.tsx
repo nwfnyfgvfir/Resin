@@ -1,8 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronDown, Eraser, Save } from "lucide-react";
+import { Save } from "lucide-react";
 import { useState } from "react";
 import { Button } from "../../components/ui/Button";
-import { Card } from "../../components/ui/Card";
 import { Input } from "../../components/ui/Input";
 import { Switch } from "../../components/ui/Switch";
 import { useI18n } from "../../i18n";
@@ -12,16 +11,16 @@ import { cleanupNodes } from "./api";
 import type { NodeCleanupMode, NodeCleanupResult } from "./types";
 
 type Props = {
+  expanded: boolean;
   selectedHashes: Set<string>;
   onCleaned: (result: NodeCleanupResult) => void;
   onClearSelection: () => void;
   showToast: (type: "success" | "error", message: string) => void;
 };
 
-export function NodeCleanupPanel({ selectedHashes, onCleaned, onClearSelection, showToast }: Props) {
+export function NodeCleanupPanel({ expanded, selectedHashes, onCleaned, onClearSelection, showToast }: Props) {
   const { t } = useI18n();
   const queryClient = useQueryClient();
-  const [expanded, setExpanded] = useState(false);
   const [draft, setDraft] = useState<{ enabled: boolean; threshold: string } | null>(null);
   const configQuery = useQuery({
     queryKey: ["system-config"],
@@ -74,32 +73,15 @@ export function NodeCleanupPanel({ selectedHashes, onCleaned, onClearSelection, 
   };
 
   return (
-    <Card className="node-cleanup-card" data-expanded={expanded} data-has-selection={selectedHashes.size > 0}>
-      <div className="node-cleanup-heading">
-        <div>
-          <h3><Eraser size={16} />{t("节点清理")}</h3>
-          <Button
-            className="node-cleanup-toggle mobile-only"
-            variant="secondary"
-            size="sm"
-            aria-expanded={expanded}
-            aria-controls="node-cleanup-content"
-            onClick={() => setExpanded((open) => !open)}
-          >
-            <Eraser size={16} />
-            {t("节点清理")}
-            <ChevronDown size={16} />
-          </Button>
-          <p>{t("仅清理选中节点。失效清理保留待测节点，高延迟清理保留无测速数据的节点。")}</p>
-        </div>
+    <>
+      {selectedHashes.size > 0 && (
         <div className="node-cleanup-selection" aria-live="polite">
           <span>{t("已选 {{count}} 个节点", { count: selectedHashes.size })}</span>
-          {selectedHashes.size > 0 && (
-            <Button size="sm" variant="ghost" onClick={onClearSelection} disabled={cleanupMutation.isPending}>{t("取消选择")}</Button>
-          )}
+          <Button size="sm" variant="ghost" onClick={onClearSelection} disabled={cleanupMutation.isPending}>{t("取消选择")}</Button>
         </div>
-      </div>
-      <div id="node-cleanup-content" className="node-cleanup-content">
+      )}
+      <div id="node-cleanup-content" className="node-cleanup-content" hidden={!expanded}>
+        <p className="field-hint">{t("仅清理选中节点。失效清理保留待测节点，高延迟清理保留无测速数据的节点。")}</p>
         <div className="node-cleanup-controls">
           <div className="field-group node-cleanup-threshold">
             <label className="field-label" htmlFor="node-cleanup-threshold">{t("高延迟阈值（ms）")}</label>
@@ -142,6 +124,6 @@ export function NodeCleanupPanel({ selectedHashes, onCleaned, onClearSelection, 
         {!validThreshold && <p className="field-error" role="alert">{t("延迟阈值必须是 1 到 2147483647 之间的整数")}</p>}
         {configQuery.isError && <p className="field-error" role="alert">{formatApiErrorMessage(configQuery.error, t)}</p>}
       </div>
-    </Card>
+    </>
   );
 }

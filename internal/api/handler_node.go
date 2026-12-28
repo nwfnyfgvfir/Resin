@@ -136,6 +136,7 @@ func HandleListNodes(cp *service.ControlPlaneService) http.HandlerFunc {
 		if v := q.Get("egress_ip"); v != "" {
 			filters.EgressIP = &v
 		}
+		filters.ASCategory = strings.ToLower(strings.TrimSpace(q.Get("as_category")))
 		if v := strings.TrimSpace(q.Get("tag_keyword")); v != "" {
 			filters.TagKeyword = &v
 		}
@@ -183,8 +184,12 @@ func HandleListNodes(cp *service.ControlPlaneService) http.HandlerFunc {
 		if !ok {
 			return
 		}
+		page := PaginateSlice(nodes, pg)
+		if filters.ASCategory == "" {
+			cp.EnrichNodeNetworks(page)
+		}
 		WriteJSON(w, http.StatusOK, nodeListPageResponse{
-			Items:                  PaginateSlice(nodes, pg),
+			Items:                  page,
 			Total:                  len(nodes),
 			Limit:                  pg.Limit,
 			Offset:                 pg.Offset,
