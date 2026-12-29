@@ -22,6 +22,10 @@ import type {
 
 const basePath = "/api/v1/metrics";
 
+export function getNodeRegions() {
+  return apiRequest<{ regions: Record<string, number>; unknown: number }>("/api/v1/nodes/regions");
+}
+
 function withWindow(path: string, window: TimeWindow, params?: Record<string, string>): string {
   const query = new URLSearchParams({
     from: window.from,

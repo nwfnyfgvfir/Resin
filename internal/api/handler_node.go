@@ -199,6 +199,13 @@ func HandleListNodes(cp *service.ControlPlaneService) http.HandlerFunc {
 	}
 }
 
+// HandleNodeRegions returns aggregate counts without disclosing node details.
+func HandleNodeRegions(cp *service.ControlPlaneService) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		WriteJSON(w, http.StatusOK, cp.NodeRegions())
+	}
+}
+
 // HandleGetNode returns a handler for GET /api/v1/nodes/{hash}.
 func HandleGetNode(cp *service.ControlPlaneService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

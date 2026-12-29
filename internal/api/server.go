@@ -126,6 +126,7 @@ func NewServerWithAddress(
 
 		// Nodes.
 		authed.Handle("GET /api/v1/nodes", HandleListNodes(cp))
+		authed.Handle("GET /api/v1/nodes/regions", HandleNodeRegions(cp))
 		authed.Handle("POST /api/v1/nodes:export", HandleExportNodes(cp))
 		authed.Handle("POST /api/v1/nodes:cleanup", HandleCleanupNodes(cp))
 		authed.Handle("GET /api/v1/nodes/{hash}", HandleGetNode(cp))

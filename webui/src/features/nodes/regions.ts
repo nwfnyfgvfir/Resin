@@ -6,6 +6,16 @@ import { getCurrentLocale, isEnglishLocale } from "../../i18n/locale";
 countries.registerLocale(enLocale);
 countries.registerLocale(zhLocale);
 
+const flags = import.meta.glob<string>("/node_modules/country-flag-icons/3x2/*.svg", {
+    eager: true,
+    query: "?url&no-inline",
+    import: "default",
+});
+
+export function getRegionFlag(code: string) {
+    return flags[`/node_modules/country-flag-icons/3x2/${code.toUpperCase()}.svg`];
+}
+
 export interface RegionOption {
     code: string;
     name: string;

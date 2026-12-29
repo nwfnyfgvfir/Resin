@@ -17,6 +17,7 @@ import {
   getDashboardGlobalSnapshotData,
 } from "./api";
 import type { DashboardGlobalData, LatencyBucket, TimeWindow } from "./types";
+import { NodeMap } from "./NodeMap";
 
 type RangeKey = "15m" | "1h" | "6h" | "24h";
 
@@ -1017,6 +1018,8 @@ export function DashboardPage() {
           <Sparkline values={leasesValues} />
         </Metric>
       </div>
+
+      <NodeMap />
 
       <div className="dashboard-main-grid">
         <Card className="dashboard-panel span-2">

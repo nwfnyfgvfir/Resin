@@ -20,6 +20,31 @@ const nodeExportFilename = "resin-nodes-subscription.txt"
 // Nodes
 // ------------------------------------------------------------------
 
+type NodeRegionCounts struct {
+	Regions map[string]int `json:"regions"`
+	Unknown int            `json:"unknown"`
+}
+
+// NodeRegions counts each pool entry once, including disabled and unhealthy
+// nodes. Entries sharing an egress IP are still separate nodes.
+func (s *ControlPlaneService) NodeRegions() NodeRegionCounts {
+	counts := NodeRegionCounts{Regions: make(map[string]int)}
+	var lookup func(netip.Addr) string
+	if s.GeoIP != nil {
+		lookup = s.GeoIP.Lookup
+	}
+	s.Pool.Range(func(_ node.Hash, entry *node.NodeEntry) bool {
+		region := strings.ToLower(entry.GetRegion(lookup))
+		if region == "" {
+			counts.Unknown++
+		} else {
+			counts.Regions[region]++
+		}
+		return true
+	})
+	return counts
+}
+
 // NodeFilters holds query filters for listing nodes.
 type NodeFilters struct {
 	PlatformID     *string

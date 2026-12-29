@@ -22,7 +22,7 @@ import type { Platform } from "../platforms/types";
 import { listSubscriptions } from "../subscriptions/api";
 import { exportNodes, getNode, listNodes, probeEgress, probeLatency } from "./api";
 import type { NodeExportText, NodeSummary } from "./types";
-import { getRegionName } from "./regions";
+import { RegionLabel } from "./RegionLabel";
 import { RegionSelect } from "./RegionSelect";
 import { NodeCleanupPanel } from "./NodeCleanupPanel";
 import type { NodeListFilters, NodeSortBy, SortOrder } from "./types";
@@ -243,24 +243,6 @@ function sortIndicator(active: boolean, order: SortOrder): string {
     return "↕";
   }
   return order === "asc" ? "▲" : "▼";
-}
-
-const flags = import.meta.glob<string>("/node_modules/country-flag-icons/3x2/*.svg", {
-  eager: true,
-  query: "?url&no-inline",
-  import: "default",
-});
-
-function RegionLabel({ region }: { region?: string }) {
-  const code = region?.toUpperCase() ?? "";
-  const name = code.length === 2 ? getRegionName(code) : undefined;
-  const src = flags[`/node_modules/country-flag-icons/3x2/${code}.svg`];
-  return (
-    <span className="region-label" title={name ? `${code} · ${name}` : code}>
-      {src && <img width={18} height={12} src={src} alt="" loading="lazy" />}
-      <span>{name ?? (code || "—")}</span>
-    </span>
-  );
 }
 
 function networkLabel(node: NodeSummary) {
